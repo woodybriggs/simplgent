@@ -1,0 +1,353 @@
+package core
+
+import (
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"simplgent/internal/llm"
+	"simplgent/internal/store"
+	"simplgent/internal/tools"
+)
+
+// startLLMServer starts a minimal HTTP server on a Unix socket that mimics
+// the simpllm SSE streaming API. It returns text chunks with no tool calls.
+func startLLMServer(t *testing.T, text string) string {
+	t.Helper()
+
+	sockPath := filepath.Join(t.TempDir(), "test.llm.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("failed to create unix socket: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming not supported", http.StatusInternalServerError)
+			return
+		}
+
+		// Send text chunks.
+		for _, ch := range text {
+			chunk := llm.StreamChunk{
+				Choices: []llm.StreamChoice{{
+					Delta: llm.StreamDelta{
+						Content: string(ch),
+					},
+				}},
+			}
+			data, _ := json.Marshal(chunk)
+			fmt.Fprintf(w, "data: %s\n\n", data)
+			flusher.Flush()
+		}
+
+		// Send [DONE].
+		fmt.Fprintf(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	})
+
+	server := &http.Server{Handler: mux}
+	go func() {
+		_ = server.Serve(ln)
+	}()
+
+	t.Cleanup(func() {
+		server.Close()
+		os.Remove(sockPath)
+	})
+
+	return sockPath
+}
+
+// newTestSystem creates a System with a real store and a mock LLM server.
+// It writes a minimal agent markdown file so loadAgent works.
+func newTestSystem(t *testing.T, llmSocketPath string, agentName string, agentPrompt string) *System {
+	t.Helper()
+
+	storeDir := t.TempDir()
+	st, err := store.New(storeDir)
+	if err != nil {
+		t.Fatalf("failed to create store: %v", err)
+	}
+
+	agentsDir := t.TempDir()
+	agentPath := filepath.Join(agentsDir, agentName+".md")
+	agentContent := fmt.Sprintf("---\nname: %s\nmodel: any\ntools: []\n---\n%s\n", agentName, agentPrompt)
+	if err := os.WriteFile(agentPath, []byte(agentContent), 0644); err != nil {
+		t.Fatalf("failed to write agent file: %v", err)
+	}
+
+	s := &System{
+		baseDir:      agentsDir,
+		defaultAgent: agentName,
+		agents:       map[string]string{agentName: agentPath},
+		tools:        tools.NewRegistry(),
+		llm:          llm.NewClient(llmSocketPath),
+		store:        st,
+		lua:          luaRunner{},
+		logWriter:    os.Stderr,
+	}
+	s.threads = NewThreadManager(s)
+
+	return s
+}
+
+// TestDelegatedTaskStatusTransition verifies the core bug:
+// A delegated task finishes its runLoop (text response, no tool calls),
+// and the status transitions from "running" to "stopped".
+func TestDelegatedTaskStatusTransition(t *testing.T) {
+	sockPath := startLLMServer(t, "Exploration complete. The repo contains a multi-agent orchestration framework.")
+
+	s := newTestSystem(t, sockPath, "explorer", "You are an explorer agent.")
+
+	// Simulate delegate_task: spawn a child thread.
+	parentID := s.store.NewThread()
+	childID := store.ChildThreadID(parentID)
+
+	managed := s.threads.SpawnChild(
+		"Explore the repository and report findings.",
+		"explorer",
+		childID,
+		parentID,
+	)
+
+	// Verify initial status is running.
+	status, ok := s.threads.GetStatus(childID)
+	if !ok {
+		t.Fatal("child thread not found in ThreadManager")
+	}
+	if status != StatusRunning {
+		t.Fatalf("expected initial status 'running', got %q", status)
+	}
+
+	// Wait for the child to finish (with timeout).
+	done := make(chan struct{})
+	go func() {
+		managed.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// success
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for child thread to complete")
+	}
+
+	// THE BUG: after the child finishes, status must be "stopped".
+	status, ok = s.threads.GetStatus(childID)
+	if !ok {
+		t.Fatal("child thread not found after completion")
+	}
+	if status != StatusStopped {
+		t.Fatalf("expected status 'stopped' after completion, got %q", status)
+	}
+
+	// Result should be available.
+	result := managed.Wait()
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if result.Content != "Exploration complete. The repo contains a multi-agent orchestration framework." {
+		t.Fatalf("unexpected content: %q", result.Content)
+	}
+}
+
+// TestCheckTaskAfterCompletion verifies that check_task returns the
+// correct status when the child has already finished.
+func TestCheckTaskAfterCompletion(t *testing.T) {
+	sockPath := startLLMServer(t, "Analysis done.")
+
+	s := newTestSystem(t, sockPath, "explorer", "You are an explorer agent.")
+
+	parentID := s.store.NewThread()
+	childID := store.ChildThreadID(parentID)
+
+	_ = s.threads.SpawnChild(
+		"Analyze the codebase.",
+		"explorer",
+		childID,
+		parentID,
+	)
+
+	// Wait for completion.
+	s.threads.Get(childID) // ensure it exists
+	managed, _ := s.threads.Get(childID)
+	managed.Wait()
+
+	// Now check_task should see "stopped", not "running".
+	status, ok := s.threads.GetStatus(childID)
+	if !ok {
+		t.Fatal("child thread not found")
+	}
+	if status != StatusStopped {
+		t.Fatalf("check_task sees status %q, want %q", status, StatusStopped)
+	}
+}
+
+// TestMultipleDelegatedTasks verifies that multiple concurrent delegated
+// tasks all transition to stopped independently.
+func TestMultipleDelegatedTasks(t *testing.T) {
+	sockPath := startLLMServer(t, "Task result")
+
+	s := newTestSystem(t, sockPath, "explorer", "You are an explorer agent.")
+
+	parentID := s.store.NewThread()
+	var children []*ManagedThread
+	var childIDs []string
+
+	for i := 0; i < 3; i++ {
+		childID := store.ChildThreadID(parentID)
+		childIDs = append(childIDs, childID)
+		children = append(children, s.threads.SpawnChild(
+			fmt.Sprintf("Task %d", i),
+			"explorer",
+			childID,
+			parentID,
+		))
+	}
+
+	// All should start as running.
+	for i, cid := range childIDs {
+		status, ok := s.threads.GetStatus(cid)
+		if !ok {
+			t.Fatalf("child %d not found", i)
+		}
+		if status != StatusRunning {
+			t.Fatalf("child %d: expected running, got %q", i, status)
+		}
+	}
+
+	// Wait for all to finish.
+	for i, child := range children {
+		done := make(chan struct{})
+		go func() {
+			child.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatalf("child %d timed out", i)
+		}
+	}
+
+	// All should be stopped now.
+	for i, cid := range childIDs {
+		status, ok := s.threads.GetStatus(cid)
+		if !ok {
+			t.Fatalf("child %d not found after completion", i)
+		}
+		if status != StatusStopped {
+			t.Fatalf("child %d: expected stopped, got %q", i, status)
+		}
+	}
+}
+
+// TestNotificationOnCompletion verifies that a notification is sent
+// when a delegated task completes.
+func TestNotificationOnCompletion(t *testing.T) {
+	sockPath := startLLMServer(t, "Done!")
+
+	s := newTestSystem(t, sockPath, "explorer", "You are an explorer agent.")
+
+	parentID := s.store.NewThread()
+	childID := store.ChildThreadID(parentID)
+
+	_ = s.threads.SpawnChild(
+		"Do something",
+		"explorer",
+		childID,
+		parentID,
+	)
+
+	// Wait a bit for the goroutine to finish and send notification.
+	select {
+	case n := <-s.threads.Notifications():
+		if n.ThreadID != childID {
+			t.Fatalf("notification thread ID: got %q, want %q", n.ThreadID, childID)
+		}
+		if n.Agent != "explorer" {
+			t.Fatalf("notification agent: got %q, want %q", n.Agent, "explorer")
+		}
+		if n.Message == "" {
+			t.Fatal("notification message should not be empty")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for notification")
+	}
+}
+
+// TestCheckTaskStatusDuringAndAfter verifies the race condition fix:
+// GetStatus must return consistent values even when called from
+// different goroutines while the child is transitioning.
+func TestCheckTaskStatusDuringAndAfter(t *testing.T) {
+	sockPath := startLLMServer(t, "Final answer")
+
+	s := newTestSystem(t, sockPath, "explorer", "You are an explorer agent.")
+
+	parentID := s.store.NewThread()
+	childID := store.ChildThreadID(parentID)
+
+	managed := s.threads.SpawnChild(
+		"Quick task",
+		"explorer",
+		childID,
+		parentID,
+	)
+
+	// Poll GetStatus rapidly while the child runs and completes.
+	var lastStatus ThreadStatus
+	pollCount := 0
+	done := make(chan struct{})
+
+	go func() {
+		managed.Wait()
+		close(done)
+	}()
+
+	for {
+		status, ok := s.threads.GetStatus(childID)
+		if !ok {
+			t.Fatal("child thread disappeared")
+		}
+		pollCount++
+
+		// Status should only ever be running or stopped, never anything else.
+		if status != StatusRunning && status != StatusStopped {
+			t.Fatalf("unexpected status %q during poll #%d", status, pollCount)
+		}
+
+		// Once we see stopped, we should keep seeing stopped.
+		if lastStatus == StatusStopped && status == StatusRunning {
+			t.Fatalf("status regressed from stopped back to running at poll #%d", pollCount)
+		}
+		lastStatus = status
+
+		if status == StatusStopped {
+			break
+		}
+
+		if pollCount > 10000 {
+			t.Fatal("too many polls without reaching stopped")
+		}
+	}
+
+	<-done
+
+	// Final check should still be stopped.
+	status, _ := s.threads.GetStatus(childID)
+	if status != StatusStopped {
+		t.Fatalf("final status: got %q, want %q", status, StatusStopped)
+	}
+}

@@ -1,0 +1,205 @@
+package store
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"simplgent/internal/llm"
+)
+
+// ContentPart is a single piece of content in a message.
+// Each part has a type and a string payload.
+type ContentPart struct {
+	Type string `json:"type"`              // "text", "tool_call", "tool_result"
+	ID   string `json:"id,omitempty"`      // tool call ID (for tool_call and tool_result)
+	Text string `json:"text"`              // the content
+}
+
+type StoredMessage struct {
+	Role        string        `json:"role"`
+	Content     []ContentPart `json:"content,omitempty"`
+	Agent       string        `json:"agent,omitempty"`
+	ChildThread string        `json:"child_thread,omitempty"`
+	Timestamp   int64         `json:"timestamp"`
+}
+
+// --- Conversion: llm types → content parts ---
+
+// PartsFromAssistant builds content parts from assistant text + tool calls.
+func PartsFromAssistant(text string, toolCalls []llm.ToolCall) []ContentPart {
+	var parts []ContentPart
+	if text != "" {
+		parts = append(parts, ContentPart{Type: "text", Text: text})
+	}
+	for _, tc := range toolCalls {
+		data, _ := json.Marshal(tc)
+		parts = append(parts, ContentPart{
+			Type: "tool_call",
+			ID:   tc.ID,
+			Text: string(canonicalizeJSON(json.RawMessage(data))),
+		})
+	}
+	return parts
+}
+
+// PartsFromToolResult builds a content part for a tool result.
+func PartsFromToolResult(toolCallID, result string) []ContentPart {
+	return []ContentPart{{Type: "tool_result", ID: toolCallID, Text: result}}
+}
+
+// PartsFromUser builds content parts from user text.
+func PartsFromUser(text string) []ContentPart {
+	if text == "" {
+		return nil
+	}
+	return []ContentPart{{Type: "text", Text: text}}
+}
+
+// --- Conversion: content parts → llm types ---
+
+// PartsToLLM extracts text, tool calls, and tool call ID from content parts
+// suitable for building an llm.Message.
+func PartsToLLM(parts []ContentPart) (text string, toolCalls []llm.ToolCall, toolCallID string) {
+	for _, p := range parts {
+		switch p.Type {
+		case "text":
+			if text != "" {
+				text += "\n"
+			}
+			text += p.Text
+		case "tool_call":
+			var tc llm.ToolCall
+			if err := json.Unmarshal([]byte(p.Text), &tc); err == nil {
+				toolCalls = append(toolCalls, tc)
+			}
+		case "tool_result":
+			text = p.Text
+			toolCallID = p.ID
+		}
+	}
+	return
+}
+
+// --- Canonical JSON ---
+
+// canonicalizeJSON normalizes JSON by parsing and re-serializing with sorted
+// map keys. Returns the original bytes if parsing fails.
+func canonicalizeJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return raw
+	}
+	out, err := json.Marshal(canonicalValue(v))
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func canonicalValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		sorted := make(map[string]any, len(val))
+		for k, v2 := range val {
+			sorted[k] = canonicalValue(v2)
+		}
+		return sorted
+	case []any:
+		out := make([]any, len(val))
+		for i, v2 := range val {
+			out[i] = canonicalValue(v2)
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+// --- Store ---
+
+type Store struct {
+	dir string
+}
+
+func New(dir string) (*Store, error) {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return nil, err
+	}
+	return &Store{dir: dir}, nil
+}
+
+func (s *Store) NewThread() string {
+	return newUUID()
+}
+
+func (s *Store) Append(threadID string, msg StoredMessage) error {
+	if msg.Timestamp == 0 {
+		msg.Timestamp = time.Now().Unix()
+	}
+
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+
+	path := filepath.Join(s.dir, threadID+".jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	_, err = f.Write(data)
+	return err
+}
+
+func (s *Store) Load(threadID string) ([]StoredMessage, error) {
+	path := filepath.Join(s.dir, threadID+".jsonl")
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+
+	var msgs []StoredMessage
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		var msg StoredMessage
+		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
+			continue
+		}
+		msgs = append(msgs, msg)
+	}
+	return msgs, scanner.Err()
+}
+
+func (s *Store) ThreadExists(threadID string) bool {
+	path := filepath.Join(s.dir, threadID+".jsonl")
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+// ChildThreadID returns a new thread ID scoped to a parent thread.
+func ChildThreadID(parentID string) string {
+	return parentID + "." + newUUID()
+}
+
+func newUUID() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:])
+}
