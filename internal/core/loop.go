@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"simplgent/internal/llm"
 	"simplgent/internal/luasbox"
@@ -18,6 +20,13 @@ import (
 
 const logPrefix = "[simplgent]"
 const maxSwaps = 5
+
+// Context window threshold: when token estimate exceeds this fraction of the
+// default window, a compaction hint is injected into the LLM context.
+const (
+	defaultContextWindow = 128000
+	compactThresholdPct  = 0.20
+)
 
 // ThreadMessage is a unit of communication between parent and child threads.
 type ThreadMessage struct {
@@ -323,21 +332,29 @@ func (s *System) HandleMessageWithContext(ctx context.Context, userMessage strin
 	if threadID == "" {
 		threadID = s.store.NewThread()
 	}
-	s.logMsg("[USER] %s (thread=%s)", truncate(userMessage, 200), threadID[:8])
+	s.logMsg("[USER] %s (thread=%s)", truncate(userMessage, 200), shortID(threadID))
 
 	events := make(chan StreamEvent)
 	go func() {
 		defer close(events)
-		s.runLoop(ctx, userMessage, threadID, events, nil)
+		s.runLoop(ctx, userMessage, threadID, events, nil, nil)
 	}()
 
 	return events, threadID
 }
 
-func (s *System) runLoop(ctx context.Context, userMessage string, threadID string, events chan<- StreamEvent, bus *ThreadBus, initialAgent ...string) (string, error) {
+func (s *System) runLoop(ctx context.Context, userMessage string, threadID string, events chan<- StreamEvent, bus *ThreadBus, eventsActive *atomic.Bool, initialAgent ...string) (string, error) {
+	// emit sends an event only when eventsActive is nil (always active) or true.
+	emit := func(event StreamEvent) {
+		if eventsActive != nil && !eventsActive.Load() {
+			return
+		}
+		sendEvent(events, event)
+	}
+
 	history, err := s.store.Load(threadID)
 	if err != nil {
-		sendEvent(events, StreamEvent{Type: "error", Error: fmt.Sprintf("loading thread: %v", err)})
+		emit(StreamEvent{Type: "error", Error: fmt.Sprintf("loading thread: %v", err)})
 		return "", fmt.Errorf("loading thread: %w", err)
 	}
 
@@ -375,11 +392,12 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 	})
 
 	swapCount := 0
+	var promptTokens int // from the last LLM response usage
 
 	for {
 		if ctx.Err() != nil {
 			s.logMsg("[AGENT] context canceled before iteration")
-			sendEvent(events, StreamEvent{Type: "error", Error: "canceled"})
+			emit(StreamEvent{Type: "error", Error: "canceled"})
 			return "", ctx.Err()
 		}
 
@@ -387,15 +405,17 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		if notifs := s.threads.DrainNotifications(); len(notifs) > 0 {
 			var sb strings.Builder
 			for _, n := range notifs {
-				sb.WriteString(fmt.Sprintf("[Notification] Background task %s (%s) stopped: %s\n", n.ThreadID[:8], n.Agent, n.Message))
+				sb.WriteString(fmt.Sprintf("[Notification] Background task %s (%s) stopped: %s\n", shortID(n.ThreadID), n.Agent, n.Message))
 			}
 			notifMsg := sb.String()
 			s.logMsg("[AGENT] injecting %d notification(s)", len(notifs))
 			messages = append(messages, llm.Message{Role: "user", Content: notifMsg})
 		}
-		agent, err := s.loadAgent(currentAgentName)
+		agent, err := s.loadAgent(currentAgentName, &markdown.ThreadMeta{
+			PromptTokens: promptTokens,
+		})
 		if err != nil {
-			sendEvent(events, StreamEvent{Type: "error", Error: err.Error()})
+			emit(StreamEvent{Type: "error", Error: err.Error()})
 			return "", err
 		}
 
@@ -404,8 +424,8 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		// Build tool defs: task tools + swap_agent + reload + agent's own tools.
 		// Child threads (bus != nil) cannot delegate or spawn tasks — only the root thread can.
 		var toolDefs []tools.ToolDefinition
-		for _, builtin := range []string{"do_task", "delegate_task", "check_task", "await_task", "list_tasks", "swap_agent", "reload"} {
-			if bus != nil && (builtin == "do_task" || builtin == "delegate_task" || builtin == "check_task" || builtin == "await_task" || builtin == "list_tasks") {
+		for _, builtin := range []string{"do_task", "delegate_task", "check_task", "await_task", "list_tasks", "compact_history", "swap_agent", "reload"} {
+			if bus != nil && (builtin == "do_task" || builtin == "delegate_task" || builtin == "check_task" || builtin == "await_task" || builtin == "list_tasks" || builtin == "compact_history") {
 				continue
 			}
 			if t, ok := s.tools.Get(builtin); ok {
@@ -422,6 +442,15 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			allMessages = append(allMessages, llm.Message{Role: "system", Content: agent.Prompt})
 			allMessages = append(allMessages, messages...)
 
+			// Context threshold hint: inject a transient note when token usage
+			// exceeds the soft threshold. Not persisted — the agent sees it this
+			// turn and can decide to compact.
+			if promptTokens > int(float64(defaultContextWindow)*compactThresholdPct) {
+				pct := promptTokens * 100 / defaultContextWindow
+				hint := fmt.Sprintf("[System] Context is at approximately %d%% (~%d / %d tokens). If you are at a natural checkpoint (task complete, about to start new work), consider calling compact_history to summarize older messages and free up context space.", pct, promptTokens, defaultContextWindow)
+				allMessages = append(allMessages, llm.Message{Role: "user", Content: hint})
+			}
+
 			// Set up bus input channel (nil when no bus).
 			var busIn <-chan ThreadMessage
 			if bus != nil {
@@ -431,12 +460,13 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			ch, err := s.llm.ChatStream(agent.Model, allMessages, toolDefs, threadID)
 			if err != nil {
 				s.logMsg("[AGENT] LLM error: %v", err)
-				sendEvent(events, StreamEvent{Type: "error", Error: err.Error()})
+				emit(StreamEvent{Type: "error", Error: err.Error()})
 				return "", err
 			}
 
 			var content strings.Builder
 			toolCalls := make(map[int]*llm.ToolCall)
+			var lastUsage *llm.Usage
 
 			// Collect LLM response while also checking for bus messages and cancellation.
 			collecting := true
@@ -444,13 +474,17 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				select {
 				case <-ctx.Done():
 					s.logMsg("[AGENT] context canceled")
-					sendEvent(events, StreamEvent{Type: "error", Error: "canceled"})
+					emit(StreamEvent{Type: "error", Error: "canceled"})
 					return "", ctx.Err()
 
 				case chunk, ok := <-ch:
 					if !ok {
 						collecting = false
 						continue
+					}
+					// Capture usage from the final chunk.
+					if chunk.Usage != nil {
+						lastUsage = chunk.Usage
 					}
 					if len(chunk.Choices) == 0 {
 						continue
@@ -459,7 +493,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 					if delta.Content != "" {
 						content.WriteString(delta.Content)
-						sendEvent(events, StreamEvent{Type: "text", Content: delta.Content})
+						emit(StreamEvent{Type: "text", Content: delta.Content})
 					}
 
 					for _, tc := range delta.ToolCalls {
@@ -498,6 +532,11 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					}
 				}
 			}
+			// Update prompt token count from the LLM response.
+			if lastUsage != nil {
+				promptTokens = lastUsage.PromptTokens
+				s.logMsg("[AGENT] usage: prompt=%d completion=%d total=%d", lastUsage.PromptTokens, lastUsage.CompletionTokens, lastUsage.TotalTokens)
+			}
 			if len(toolCalls) == 0 {
 				s.logMsg("[AGENT] responding with text (%d chars)", content.Len())
 				s.store.Append(threadID, store.StoredMessage{
@@ -517,7 +556,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 						// nobody reading — result captured by ThreadManager
 					}
 				}
-				sendEvent(events, StreamEvent{Type: "done", ThreadID: threadID})
+				emit(StreamEvent{Type: "done", ThreadID: threadID})
 				return content.String(), nil
 			}
 
@@ -550,7 +589,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					json.Unmarshal([]byte(tc.Function.Arguments), &args)
 					swapRequest = &swapInfo{Target: args.Agent, Context: args.Context}
 					s.logMsg("[AGENT] -> swap_agent(%s)", args.Agent)
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_call",
 						ToolCallID: tc.ID,
 						ToolName:   "swap_agent",
@@ -559,7 +598,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 					// Store the swap as a tool result so history is consistent.
 					swapResult := fmt.Sprintf("Swapping conversation to agent %q.", args.Agent)
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_result",
 						ToolCallID: tc.ID,
 						Result:     swapResult,
@@ -581,8 +620,8 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					}
 					json.Unmarshal([]byte(tc.Function.Arguments), &args)
 					childThreadID := store.ChildThreadID(threadID)
-					s.logMsg("[AGENT:%s] -> do_task(%s) child=%s: %s", currentAgentName, args.Agent, childThreadID[:8], truncate(args.Task, 150))
-					sendEvent(events, StreamEvent{
+					s.logMsg("[AGENT:%s] -> do_task(%s) child=%s: %s", currentAgentName, args.Agent, shortID(childThreadID), truncate(args.Task, 150))
+					emit(StreamEvent{
 						Type:       "tool_call",
 						ToolCallID: tc.ID,
 						ToolName:   tc.Function.Name,
@@ -590,7 +629,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					})
 
 					// Spawn child via ThreadManager and wait for result.
-					managed := s.threads.SpawnChild(args.Task, args.Agent, childThreadID, threadID)
+					managed := s.threads.SpawnChild(args.Task, args.Agent, childThreadID, threadID, true)
 
 					// Forward child events to parent.
 					for event := range managed.Events {
@@ -602,9 +641,9 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					if childResult.Error != nil {
 						result = fmt.Sprintf("Error: %v", childResult.Error)
 					}
-					s.logMsg("[AGENT:%s] <- do_task(%s) child=%s returned %d chars", currentAgentName, args.Agent, childThreadID[:8], len(result))
+					s.logMsg("[AGENT:%s] <- do_task(%s) child=%s returned %d chars", currentAgentName, args.Agent, shortID(childThreadID), len(result))
 
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_result",
 						ToolCallID: tc.ID,
 						Result:     result,
@@ -628,8 +667,8 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					}
 					json.Unmarshal([]byte(tc.Function.Arguments), &args)
 					childThreadID := store.ChildThreadID(threadID)
-					s.logMsg("[AGENT:%s] -> delegate_task(%s) child=%s: %s", currentAgentName, args.Agent, childThreadID[:8], truncate(args.Task, 150))
-					sendEvent(events, StreamEvent{
+					s.logMsg("[AGENT:%s] -> delegate_task(%s) child=%s: %s", currentAgentName, args.Agent, shortID(childThreadID), truncate(args.Task, 150))
+					emit(StreamEvent{
 						Type:       "tool_call",
 						ToolCallID: tc.ID,
 						ToolName:   tc.Function.Name,
@@ -637,12 +676,12 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					})
 
 					// Spawn child in background via ThreadManager (non-blocking).
-					s.threads.SpawnChild(args.Task, args.Agent, childThreadID, threadID)
+					s.threads.SpawnChild(args.Task, args.Agent, childThreadID, threadID, false)
 
 					result := fmt.Sprintf("Task delegated. Task ID: %s", childThreadID)
-					s.logMsg("[AGENT:%s] <- delegate_task(%s) child=%s delegated", currentAgentName, args.Agent, childThreadID[:8])
+					s.logMsg("[AGENT:%s] <- delegate_task(%s) child=%s delegated", currentAgentName, args.Agent, shortID(childThreadID))
 
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_result",
 						ToolCallID: tc.ID,
 						Result:     result,
@@ -663,8 +702,8 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 						TaskID string `json:"task_id"`
 					}
 					json.Unmarshal([]byte(tc.Function.Arguments), &args)
-					s.logMsg("[AGENT:%s] -> check_task(%s)", currentAgentName, args.TaskID[:8])
-					sendEvent(events, StreamEvent{
+					s.logMsg("[AGENT:%s] -> check_task(%s)", currentAgentName, shortID(args.TaskID))
+					emit(StreamEvent{
 						Type:       "tool_call",
 						ToolCallID: tc.ID,
 						ToolName:   tc.Function.Name,
@@ -689,9 +728,9 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 						}
 					}
 
-					s.logMsg("[AGENT:%s] <- check_task(%s): %s", currentAgentName, args.TaskID[:8], truncate(result, 100))
+					s.logMsg("[AGENT:%s] <- check_task(%s): %s", currentAgentName, shortID(args.TaskID), truncate(result, 100))
 
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_result",
 						ToolCallID: tc.ID,
 						Result:     result,
@@ -712,8 +751,8 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 						TaskID string `json:"task_id"`
 					}
 					json.Unmarshal([]byte(tc.Function.Arguments), &args)
-					s.logMsg("[AGENT:%s] -> await_task(%s)", currentAgentName, args.TaskID[:8])
-					sendEvent(events, StreamEvent{
+					s.logMsg("[AGENT:%s] -> await_task(%s)", currentAgentName, shortID(args.TaskID))
+					emit(StreamEvent{
 						Type:       "tool_call",
 						ToolCallID: tc.ID,
 						ToolName:   tc.Function.Name,
@@ -727,9 +766,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					} else {
 						status, _ := s.threads.GetStatus(args.TaskID)
 						if status == StatusRunning {
-							// Forward events while waiting.
+							// Activate events so the child starts emitting, then forward.
+							managed.ActivateEvents()
 							for event := range managed.Events {
-								events <- event
+								emit(event)
 							}
 						}
 						childResult := managed.Wait()
@@ -739,9 +779,9 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 						}
 					}
 
-					s.logMsg("[AGENT:%s] <- await_task(%s): %d chars", currentAgentName, args.TaskID[:8], len(result))
+					s.logMsg("[AGENT:%s] <- await_task(%s): %d chars", currentAgentName, shortID(args.TaskID), len(result))
 
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_result",
 						ToolCallID: tc.ID,
 						Result:     result,
@@ -759,7 +799,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 				case "list_tasks":
 					s.logMsg("[AGENT:%s] -> list_tasks()", currentAgentName)
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_call",
 						ToolCallID: tc.ID,
 						ToolName:   "list_tasks",
@@ -772,14 +812,14 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					} else {
 						var sb strings.Builder
 						for _, mt := range allThreads {
-							sb.WriteString(fmt.Sprintf("- %s  agent=%s  status=%s\n", mt.ID[:8], mt.Agent, mt.Status))
+							sb.WriteString(fmt.Sprintf("- %s  agent=%s  status=%s\n", shortID(mt.ID), mt.Agent, mt.Status))
 						}
 						result = sb.String()
 					}
 
 					s.logMsg("[AGENT:%s] <- list_tasks(): %d tasks", currentAgentName, len(allThreads))
 
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_result",
 						ToolCallID: tc.ID,
 						Result:     result,
@@ -795,9 +835,135 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 						Content: store.PartsFromToolResult(tc.ID, result),
 					})
 
+				case "compact_history":
+					var args struct {
+						KeepLast int    `json:"keep_last"`
+						Focus    string `json:"focus"`
+					}
+					json.Unmarshal([]byte(tc.Function.Arguments), &args)
+					if args.KeepLast <= 0 {
+						args.KeepLast = 10
+					}
+					s.logMsg("[AGENT:%s] -> compact_history(keep_last=%d, focus=%q)", currentAgentName, args.KeepLast, args.Focus)
+					emit(StreamEvent{
+						Type:       "tool_call",
+						ToolCallID: tc.ID,
+						ToolName:   "compact_history",
+						Arguments:  tc.Function.Arguments,
+					})
+
+					var result string
+
+					// Load current history from store.
+					fullHistory, err := s.store.Load(threadID)
+					if err != nil {
+						result = fmt.Sprintf("Error loading history: %v", err)
+					} else if len(fullHistory) <= args.KeepLast {
+						tokens := store.EstimateTokens(fullHistory)
+						result = fmt.Sprintf("Conversation is already short enough (%d messages, ~%d tokens). No compaction needed.", len(fullHistory), tokens)
+					} else {
+						// Split into old messages (to summarize) and recent window.
+						cutoff := len(fullHistory) - args.KeepLast
+						oldMessages := fullHistory[:cutoff]
+						recentMessages := fullHistory[cutoff:]
+
+						// Build conversation text for the summarizer.
+						var conv strings.Builder
+						for _, msg := range oldMessages {
+							text, _, _ := store.PartsToLLM(msg.Content)
+							if text == "" {
+								continue
+							}
+							role := msg.Role
+							if msg.Agent != "" {
+								role = fmt.Sprintf("%s/%s", role, msg.Agent)
+							}
+							conv.WriteString(fmt.Sprintf("[%s] %s\n\n", role, truncate(text, 2000)))
+						}
+
+						if conv.Len() == 0 {
+							tokensBefore := store.EstimateTokens(fullHistory)
+							result = fmt.Sprintf("No text content to summarize (%d messages, ~%d tokens).", len(fullHistory), tokensBefore)
+						} else {
+							// Build summarization prompt.
+							summaryUser := fmt.Sprintf("Summarize the following conversation history. Preserve:\n- Key decisions and their rationale\n- File paths, function names, and technical specifics\n- Open questions and pending tasks\n- Important constraints or requirements\n\nBe concise but complete. This summary will replace the original messages.\n\n---\n\n%s", conv.String())
+							if args.Focus != "" {
+								summaryUser += fmt.Sprintf("\n\nPay special attention to: %s", args.Focus)
+							}
+
+							// Call the LLM for summarization (non-streaming via stream collect).
+							summaryMsgs := []llm.Message{
+								{Role: "system", Content: "You are a conversation summarizer. Produce a concise summary that preserves all important context. Do not add commentary — just produce the summary."},
+								{Role: "user", Content: summaryUser},
+							}
+
+							s.logMsg("[AGENT] compacting: %d old messages -> summary", len(oldMessages))
+							ch, err := s.llm.ChatStream(agent.Model, summaryMsgs, nil, threadID)
+							if err != nil {
+								result = fmt.Sprintf("Error calling LLM for summarization: %v", err)
+							} else {
+								var summary strings.Builder
+								for chunk := range ch {
+									if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
+										summary.WriteString(chunk.Choices[0].Delta.Content)
+									}
+								}
+
+								// Build new history: [summary] + [recent].
+								summaryText := fmt.Sprintf("[Conversation Summary — older messages were compacted]\n%s\n[/Conversation Summary]", summary.String())
+								summaryMsg := store.StoredMessage{
+									Role:      "user",
+									Content:   store.PartsFromUser(summaryText),
+									Agent:     currentAgentName,
+									Timestamp: time.Now().Unix(),
+								}
+
+								newHistory := make([]store.StoredMessage, 0, 1+len(recentMessages))
+								newHistory = append(newHistory, summaryMsg)
+								newHistory = append(newHistory, recentMessages...)
+
+								if err := s.store.ReplaceMessages(threadID, newHistory); err != nil {
+									result = fmt.Sprintf("Error rewriting history: %v", err)
+								} else {
+									// Reload the in-memory messages slice from the new history.
+									messages = make([]llm.Message, 0, len(newHistory))
+									for _, h := range newHistory {
+										text, toolCalls, toolCallID := store.PartsToLLM(h.Content)
+										messages = append(messages, llm.Message{
+											Role:       h.Role,
+											Content:    text,
+											ToolCalls:  toolCalls,
+											ToolCallID: toolCallID,
+										})
+									}
+
+									tokensBefore := store.EstimateTokens(fullHistory)
+									tokensAfter := store.EstimateTokens(newHistory)
+									result = fmt.Sprintf("Compacted: %d messages -> %d messages. ~%d tokens -> ~%d tokens. Summary plus %d recent messages preserved.", len(fullHistory), len(newHistory), tokensBefore, tokensAfter, len(recentMessages))
+									s.logMsg("[AGENT:%s] <- compact_history: %d -> %d messages, ~%d -> ~%d tokens", currentAgentName, len(fullHistory), len(newHistory), tokensBefore, tokensAfter)
+								}
+							}
+						}
+					}
+
+					emit(StreamEvent{
+						Type:       "tool_result",
+						ToolCallID: tc.ID,
+						Result:     result,
+					})
+					messages = append(messages, llm.Message{
+						Role:       "tool",
+						Content:    result,
+						ToolCallID: tc.ID,
+					})
+					s.store.Append(threadID, store.StoredMessage{
+						Role:    "tool",
+						Content: store.PartsFromToolResult(tc.ID, result),
+					})
+
 				case "reload":
 					s.logMsg("[AGENT] -> reload()")
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_call",
 						ToolCallID: tc.ID,
 						ToolName:   "reload",
@@ -811,7 +977,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 						reloadResult = "reload tool not found"
 					}
 
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_result",
 						ToolCallID: tc.ID,
 						Result:     reloadResult,
@@ -831,13 +997,13 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					if !ok {
 						s.logMsg("[AGENT] unknown tool: %s", tc.Function.Name)
 						toolResult := fmt.Sprintf("Unknown tool: %s", tc.Function.Name)
-						sendEvent(events, StreamEvent{
+						emit(StreamEvent{
 							Type:       "tool_call",
 							ToolCallID: tc.ID,
 							ToolName:   tc.Function.Name,
 							Arguments:  tc.Function.Arguments,
 						})
-						sendEvent(events, StreamEvent{
+						emit(StreamEvent{
 							Type:       "tool_result",
 							ToolCallID: tc.ID,
 							Result:     toolResult,
@@ -858,22 +1024,29 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					json.Unmarshal([]byte(tc.Function.Arguments), &toolArgs)
 					s.logMsg("[AGENT] -> %s(%v)", tc.Function.Name, summarizeArgs(toolArgs))
 
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_call",
 						ToolCallID: tc.ID,
 						ToolName:   tc.Function.Name,
 						Arguments:  tc.Function.Arguments,
 					})
 
-					toolResult, err := tool.Execute(toolArgs)
-					if err != nil {
-						s.logMsg("[AGENT] <- %s error: %v", tc.Function.Name, err)
-						toolResult = fmt.Sprintf("Error: %v", err)
+					var toolResult string
+					var execErr error
+					if tool.Gatekeeper != nil && !tool.Gatekeeper.ApproveToolCall(tc.Function.Name, toolArgs) {
+						toolResult = fmt.Sprintf("Tool %q denied by security policy", tc.Function.Name)
+						s.logMsg("[AGENT] <- %s denied by gatekeeper", tc.Function.Name)
 					} else {
-						s.logMsg("[AGENT] <- %s returned %d chars", tc.Function.Name, len(toolResult))
+						toolResult, execErr = tool.Execute(toolArgs)
+						if execErr != nil {
+							s.logMsg("[AGENT] <- %s error: %v", tc.Function.Name, execErr)
+							toolResult = fmt.Sprintf("Error: %v", execErr)
+						} else {
+							s.logMsg("[AGENT] <- %s returned %d chars", tc.Function.Name, len(toolResult))
+						}
 					}
 
-					sendEvent(events, StreamEvent{
+					emit(StreamEvent{
 						Type:       "tool_result",
 						ToolCallID: tc.ID,
 						Result:     toolResult,
@@ -895,7 +1068,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			if swapRequest != nil {
 				swapCount++
 				if swapCount > maxSwaps {
-					sendEvent(events, StreamEvent{Type: "error", Error: fmt.Sprintf("exceeded max agent swaps (%d)", maxSwaps)})
+					emit(StreamEvent{Type: "error", Error: fmt.Sprintf("exceeded max agent swaps (%d)", maxSwaps)})
 					return "", fmt.Errorf("exceeded max agent swaps (%d)", maxSwaps)
 				}
 
@@ -911,7 +1084,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					Agent:   swapRequest.Target,
 				})
 
-				sendEvent(events, StreamEvent{Type: "agent_swap", Agent: swapRequest.Target})
+				emit(StreamEvent{Type: "agent_swap", Agent: swapRequest.Target})
 				currentAgentName = swapRequest.Target
 				continue
 			}
@@ -920,12 +1093,12 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 }
 
 // loadAgent loads an agent from its file, injects tool registry, and returns it.
-func (s *System) loadAgent(name string) (*markdown.Agent, error) {
+func (s *System) loadAgent(name string, meta *markdown.ThreadMeta) (*markdown.Agent, error) {
 	filePath, ok := s.agents[name]
 	if !ok {
 		return nil, fmt.Errorf("unknown agent: %s", name)
 	}
-	fm, body, err := markdown.ParseFileWith(filePath, s.lua)
+	fm, body, err := markdown.ParseFileWith(filePath, s.lua, meta)
 	if err != nil {
 		return nil, fmt.Errorf("loading agent %s: %w", name, err)
 	}
@@ -964,6 +1137,14 @@ func truncate(s string, max int) string {
 		return s[:max] + "..."
 	}
 	return s
+}
+
+// shortID returns the first 8 characters of an ID, or the full string if shorter.
+func shortID(id string) string {
+	if len(id) <= 8 {
+		return id
+	}
+	return id[:8]
 }
 
 func summarizeArgs(args map[string]any) string {

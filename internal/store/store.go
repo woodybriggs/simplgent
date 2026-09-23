@@ -191,6 +191,55 @@ func (s *Store) ThreadExists(threadID string) bool {
 	return err == nil
 }
 
+// ReplaceMessages overwrites the entire message history for a thread.
+// Used by compaction to replace old messages with a summary.
+func (s *Store) ReplaceMessages(threadID string, messages []StoredMessage) error {
+	path := filepath.Join(s.dir, threadID+".jsonl")
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	w := bufio.NewWriter(f)
+	for _, msg := range messages {
+		if msg.Timestamp == 0 {
+			msg.Timestamp = time.Now().Unix()
+		}
+		data, err := json.Marshal(msg)
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+	}
+	return w.Flush()
+}
+
+// EstimateTokens returns an approximate token count for the message history.
+// Uses the heuristic of ~4 characters per token.
+func EstimateTokens(messages []StoredMessage) int {
+	total := 0
+	for _, msg := range messages {
+		for _, part := range msg.Content {
+			total += len(part.Text)
+		}
+	}
+	return total / 4
+}
+
+// EstimateTokensFromLLM returns an approximate token count for LLM messages.
+// Uses the heuristic of ~4 characters per token.
+func EstimateTokensFromLLM(messages []llm.Message) int {
+	total := 0
+	for _, msg := range messages {
+		total += len(msg.Content)
+	}
+	return total / 4
+}
+
 // ChildThreadID returns a new thread ID scoped to a parent thread.
 func ChildThreadID(parentID string) string {
 	return parentID + "." + newUUID()

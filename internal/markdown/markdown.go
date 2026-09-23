@@ -10,14 +10,24 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// ThreadMeta carries per-thread runtime metadata that is injected into the
+// Lua VM as the `thread_meta` global when resolving Lua includes.
+type ThreadMeta struct {
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+}
+
 type FrontMatter struct {
-	Name        string              `yaml:"name"`
-	Description string              `yaml:"description"`
-	Model       string              `yaml:"model"`
-	Tools       []string            `yaml:"tools"`
-	Args        map[string]ArgDef   `yaml:"args"`
-	Script      string              `yaml:"script"`
-	Policy      *luasbox.ToolPolicy `yaml:"policy"`
+	Name          string              `yaml:"name"`
+	Description   string              `yaml:"description"`
+	Model         string              `yaml:"model"`
+	ContextLength int                 `yaml:"context_length"`
+	Tools         []string            `yaml:"tools"`
+	Args          map[string]ArgDef   `yaml:"args"`
+	Script        string              `yaml:"script"`
+	Policy        *luasbox.ToolPolicy `yaml:"policy"`
+	ToolPolicy    map[string]string   `yaml:"tool_policy"`
 }
 
 type ArgDef struct {
@@ -32,12 +42,14 @@ func ParseFile(path string) (*FrontMatter, string, error) {
 
 	s := luasbox.NewSandbox(nil, nil)
 
-	return ParseFileWith(path, s)
+	return ParseFileWith(path, s, nil)
 }
 
 // ParseFileWith parses a markdown file with a Lua runner for ![[lua:...]] includes.
-// Pass nil if no Lua includes are needed.
-func ParseFileWith(path string, lua LuaRunner) (*FrontMatter, string, error) {
+// Pass nil if no Lua includes are needed. Pass a ThreadMeta to inject thread
+// metadata into the Lua VM as the `thread_meta` global. The parsed frontmatter
+// is automatically injected as the `agent` global.
+func ParseFileWith(path string, lua LuaRunner, meta *ThreadMeta) (*FrontMatter, string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, "", err
@@ -47,8 +59,20 @@ func ParseFileWith(path string, lua LuaRunner) (*FrontMatter, string, error) {
 		return nil, "", err
 	}
 
+	// Build agent args from frontmatter for the Lua VM.
+	agentArgs := map[string]any{
+		"name":           fm.Name,
+		"description":    fm.Description,
+		"model":          fm.Model,
+		"context_length": fm.ContextLength,
+	}
+
 	// Resolve include directives in the body.
 	resolver := NewResolver(lua)
+	if meta != nil {
+		resolver.WithMeta(meta)
+	}
+	resolver.WithAgent(agentArgs)
 	resolved, err := resolver.Resolve(body, filepath.Dir(path))
 	if err != nil {
 		return nil, "", err

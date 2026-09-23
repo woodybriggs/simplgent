@@ -5,6 +5,7 @@ tools:
   - bash
   - file_read
   - file_write
+  - file_edit
   - git_add
   - git_commit
   - git_checkout

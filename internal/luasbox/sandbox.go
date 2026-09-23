@@ -68,6 +68,7 @@ func NewSandbox(policy *ToolPolicy, gatekeeper Gatekeeper) *Sandbox {
 
 // Execute runs the Lua script at scriptPath with the given args. The script
 // can call result(s) to set the output and exec(cmd) to run shell commands.
+// If args contains a "thread_meta" key, it is also registered as a global.
 func (sb *Sandbox) Execute(scriptPath string, args map[string]any) (string, error) {
 	// Reset output buffer.
 	sb.output.Reset()
@@ -76,8 +77,24 @@ func (sb *Sandbox) Execute(scriptPath string, args map[string]any) (string, erro
 	sb.scriptDir = filepath.Dir(scriptPath)
 
 	// Set the args global.
+	// Normalize escape sequences in string values so diffs and multi-line
+	// content survive the JSON → Go → Lua pipeline intact. LLMs often
+	// double-escape (e.g. \\n instead of \n) which breaks text matching.
+	args = normalizeEscapes(args)
 	pushMap(sb.L, args)
 	sb.L.SetGlobal("args")
+
+	// If thread_meta is in args, register it as a top-level global too.
+	if args != nil {
+		if meta, ok := args["thread_meta"]; ok {
+			pushAny(sb.L, meta)
+			sb.L.SetGlobal("thread_meta")
+		}
+		if agent, ok := args["agent"]; ok {
+			pushAny(sb.L, agent)
+			sb.L.SetGlobal("agent")
+		}
+	}
 
 	// Run the script.
 	if err := lua.DoFile(sb.L, scriptPath); err != nil {
@@ -433,5 +450,43 @@ func pushAny(l *lua.State, v any) {
 		}
 	default:
 		l.PushString(fmt.Sprintf("%v", val))
+	}
+}
+
+// normalizeEscapes deep-copies a map and decodes residual escape sequences
+// in string values. After json.Unmarshal, double-escaped content like \\n
+// (literal backslash-n) is restored to \n (actual newline), and \\" to ".
+// Order matters: \\ must be handled before \n to avoid \\n → newline.
+func normalizeEscapes(m map[string]any) map[string]any {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		out[k] = normalizeValue(v)
+	}
+	return out
+}
+
+func normalizeValue(v any) any {
+	switch val := v.(type) {
+	case string:
+		s := strings.ReplaceAll(val, `\\`, "\x00")
+		s = strings.ReplaceAll(s, `\n`, "\n")
+		s = strings.ReplaceAll(s, `\t`, "\t")
+		s = strings.ReplaceAll(s, `\"`, `"`)
+		s = strings.ReplaceAll(s, `\r`, "\r")
+		s = strings.ReplaceAll(s, "\x00", `\`)
+		return s
+	case map[string]any:
+		return normalizeEscapes(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = normalizeValue(elem)
+		}
+		return out
+	default:
+		return v
 	}
 }

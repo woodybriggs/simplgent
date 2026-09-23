@@ -24,3 +24,8 @@ Write content to a file on disk.
 ### Notes
 - Creates parent directories if needed
 - Overwrites existing files unless append is true
+
+### When to use
+- Use when you want to create a file that does not exist yet
+- Use when you want to append to a file that already exists
+- Do not use when you want to edit a file, prefer edit file or file edit tools instead 

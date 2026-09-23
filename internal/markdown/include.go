@@ -30,8 +30,10 @@ type LuaRunner interface {
 
 // Resolver resolves include directives in a markdown body.
 type Resolver struct {
-	lua  LuaRunner
-	seen map[string]bool
+	lua   LuaRunner
+	seen  map[string]bool
+	meta  *ThreadMeta
+	agent map[string]any
 }
 
 // NewResolver creates a Resolver. lua may be nil if no Lua includes are needed.
@@ -40,6 +42,20 @@ func NewResolver(lua LuaRunner) *Resolver {
 		lua:  lua,
 		seen: make(map[string]bool),
 	}
+}
+
+// WithMeta sets thread metadata that will be passed to Lua scripts as the
+// `thread_meta` global. Returns the resolver for chaining.
+func (r *Resolver) WithMeta(meta *ThreadMeta) *Resolver {
+	r.meta = meta
+	return r
+}
+
+// WithAgent sets agent metadata (typically from frontmatter) that will be
+// passed to Lua scripts as the `agent` global. Returns the resolver for chaining.
+func (r *Resolver) WithAgent(agent map[string]any) *Resolver {
+	r.agent = agent
+	return r
 }
 
 // Resolve processes body, replacing all include directives with file contents.
@@ -89,7 +105,21 @@ func (r *Resolver) resolve(body string, baseDir string, depth int) (string, erro
 			if r.lua == nil {
 				return "", fmt.Errorf("include lua %s: no lua runner configured", path)
 			}
-			result, err := r.lua.Execute(absPath, nil)
+			var args map[string]any
+			if r.meta != nil || r.agent != nil {
+				args = make(map[string]any)
+				if r.meta != nil {
+					args["thread_meta"] = map[string]any{
+						"prompt_tokens":     r.meta.PromptTokens,
+						"completion_tokens": r.meta.CompletionTokens,
+						"total_tokens":      r.meta.TotalTokens,
+					}
+				}
+				if r.agent != nil {
+					args["agent"] = r.agent
+				}
+			}
+			result, err := r.lua.Execute(absPath, args)
 			if err != nil {
 				return "", fmt.Errorf("include lua %s: %w", path, err)
 			}

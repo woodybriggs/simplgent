@@ -21,6 +21,7 @@ type Tool struct {
 	Args        map[string]markdown.ArgDef
 	UsageGuide  string
 	Execute     func(args map[string]any) (string, error)
+	Gatekeeper  Gatekeeper // optional: gates execution before running
 }
 
 // ToolDefinition is the OpenAI-compatible tool schema sent to the LLM.
@@ -98,6 +99,15 @@ func (r *Registry) Names() []string {
 	return names
 }
 
+// SetGatekeeper assigns a gatekeeper to a tool by name. The gatekeeper is
+// checked before the tool's Execute function runs. If the gatekeeper denies
+// the call, Execute is never invoked.
+func (r *Registry) SetGatekeeper(name string, gk Gatekeeper) {
+	if t, ok := r.tools[name]; ok {
+		t.Gatekeeper = gk
+	}
+}
+
 // LoadFromMarkdown parses a tool definition markdown file and registers it.
 func (r *Registry) LoadFromMarkdown(path string) error {
 	fm, body, err := markdown.ParseFile(path)
@@ -132,6 +142,16 @@ func (r *Registry) LoadFromMarkdown(path string) error {
 	switch fm.Name {
 	case "bash":
 		tool.Execute = executeBash
+		// Set up bash gatekeeper from tool_policy frontmatter.
+		if fm.ToolPolicy != nil {
+			bp := &BashPolicy{
+				Safe:      fm.ToolPolicy["safe"],
+				Moderate:  fm.ToolPolicy["moderate"],
+				Dangerous: fm.ToolPolicy["dangerous"],
+				Blocked:   fm.ToolPolicy["blocked"],
+			}
+			tool.Gatekeeper = &BashGatekeeper{Policy: bp}
+		}
 	case "file_write":
 		tool.Execute = executeFileWrite
 	default:

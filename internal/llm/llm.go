@@ -59,14 +59,26 @@ type FunctionCall struct {
 }
 
 type chatRequest struct {
-	Model    string               `json:"model"`
-	Messages []Message            `json:"messages"`
-	Tools    []tools.ToolDefinition `json:"tools,omitempty"`
-	Stream   bool                 `json:"stream"`
+	Model         string               `json:"model"`
+	Messages      []Message            `json:"messages"`
+	Tools         []tools.ToolDefinition `json:"tools,omitempty"`
+	Stream        bool                 `json:"stream"`
+	StreamOptions *streamOptions       `json:"stream_options,omitempty"`
+}
+
+type streamOptions struct {
+	IncludeUsage bool `json:"include_usage"`
 }
 
 type StreamChunk struct {
 	Choices []StreamChoice `json:"choices"`
+	Usage   *Usage         `json:"usage,omitempty"`
+}
+
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
 }
 
 type StreamChoice struct {
@@ -102,10 +114,11 @@ func NewClient(socketPath string) *Client {
 
 func (c *Client) ChatStream(model string, messages []Message, toolDefs []tools.ToolDefinition, threadID string) (<-chan StreamChunk, error) {
 	req := chatRequest{
-		Model:    model,
-		Messages: messages,
-		Tools:    toolDefs,
-		Stream:   true,
+		Model:         model,
+		Messages:      messages,
+		Tools:         toolDefs,
+		Stream:        true,
+		StreamOptions: &streamOptions{IncludeUsage: true},
 	}
 
 	body, err := json.Marshal(req)

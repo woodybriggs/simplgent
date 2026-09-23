@@ -4,7 +4,7 @@ model: any
 tools:
   - bash
   - file_read
-  - file_write
+  - file_edit
 ---
 
 ## Purpose

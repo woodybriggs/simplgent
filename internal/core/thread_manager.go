@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 )
 
 // ThreadStatus represents the state of a managed thread.
@@ -22,15 +23,22 @@ type ThreadResult struct {
 
 // ManagedThread represents a running or completed thread with its event stream.
 type ManagedThread struct {
-	ID       string
-	ParentID string       // empty for root threads
-	Agent    string       // agent name
-	Status   ThreadStatus
-	Events   <-chan StreamEvent
-	Bus      *ThreadBus   // for parent→child communication; nil for root threads
-	result   ThreadResult
-	cancel   context.CancelFunc
-	done     chan struct{} // closed when thread finishes
+	ID           string
+	ParentID     string       // empty for root threads
+	Agent        string       // agent name
+	Status       ThreadStatus
+	Events       <-chan StreamEvent
+	Bus          *ThreadBus   // for parent→child communication; nil for root threads
+	eventsActive atomic.Bool  // when false, runLoop skips emitting events
+	result       ThreadResult
+	cancel       context.CancelFunc
+	done         chan struct{} // closed when thread finishes
+}
+
+// ActivateEvents tells the runLoop to start emitting events on this thread's
+// events channel. Called by await_task when a consumer is ready.
+func (mt *ManagedThread) ActivateEvents() {
+	mt.eventsActive.Store(true)
 }
 
 // Wait blocks until the thread completes and returns its result.
@@ -78,16 +86,17 @@ func (tm *ThreadManager) Notifications() <-chan Notification {
 // Spawn starts a new root thread (no parent bus).
 func (tm *ThreadManager) Spawn(task, agentName string) *ManagedThread {
 	threadID := tm.system.store.NewThread()
-	return tm.spawn(task, agentName, threadID, "")
+	return tm.spawn(task, agentName, threadID, "", true)
 }
 
 // SpawnChild starts a child thread under a parent.
 // threadID should be generated via store.ChildThreadID(parentID).
-func (tm *ThreadManager) SpawnChild(task, agentName, threadID, parentID string) *ManagedThread {
-	return tm.spawn(task, agentName, threadID, parentID)
+// If emitEvents is true, the child's runLoop will emit streaming events.
+func (tm *ThreadManager) SpawnChild(task, agentName, threadID, parentID string, emitEvents bool) *ManagedThread {
+	return tm.spawn(task, agentName, threadID, parentID, emitEvents)
 }
 
-func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string) *ManagedThread {
+func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string, emitEvents bool) *ManagedThread {
 	ctx, cancel := context.WithCancel(context.Background())
 	events := make(chan StreamEvent, 256)
 
@@ -100,6 +109,7 @@ func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string) *Mana
 		cancel:   cancel,
 		done:     make(chan struct{}),
 	}
+	mt.eventsActive.Store(emitEvents)
 
 	// Create a bus for child threads so the parent can send context.
 	if parentID != "" {
@@ -116,7 +126,7 @@ func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string) *Mana
 		defer close(mt.done)
 		defer close(events)
 
-		content, err := tm.system.runLoop(ctx, task, threadID, events, mt.Bus, agentName)
+		content, err := tm.system.runLoop(ctx, task, threadID, events, mt.Bus, &mt.eventsActive, agentName)
 
 		tm.mu.Lock()
 		defer tm.mu.Unlock()

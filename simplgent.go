@@ -23,6 +23,15 @@ type ThreadResult = core.ThreadResult
 // ThreadStatus represents the state of a managed thread.
 type ThreadStatus = core.ThreadStatus
 
+// Thread status constants.
+const (
+	StatusRunning = core.StatusRunning
+	StatusStopped = core.StatusStopped
+)
+
+// Notification is sent when a background thread changes state.
+type Notification = core.Notification
+
 // Server is the HTTP server for the agent system.
 type Server = core.Server
 

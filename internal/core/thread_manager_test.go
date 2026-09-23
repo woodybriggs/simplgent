@@ -119,6 +119,7 @@ func TestDelegatedTaskStatusTransition(t *testing.T) {
 		"explorer",
 		childID,
 		parentID,
+		true,
 	)
 
 	// Verify initial status is running.
@@ -178,6 +179,7 @@ func TestCheckTaskAfterCompletion(t *testing.T) {
 		"explorer",
 		childID,
 		parentID,
+		true,
 	)
 
 	// Wait for completion.
@@ -214,6 +216,7 @@ func TestMultipleDelegatedTasks(t *testing.T) {
 			"explorer",
 			childID,
 			parentID,
+			true,
 		))
 	}
 
@@ -269,6 +272,7 @@ func TestNotificationOnCompletion(t *testing.T) {
 		"explorer",
 		childID,
 		parentID,
+		true,
 	)
 
 	// Wait a bit for the goroutine to finish and send notification.
@@ -304,6 +308,7 @@ func TestCheckTaskStatusDuringAndAfter(t *testing.T) {
 		"explorer",
 		childID,
 		parentID,
+		true,
 	)
 
 	// Poll GetStatus rapidly while the child runs and completes.
@@ -349,5 +354,59 @@ func TestCheckTaskStatusDuringAndAfter(t *testing.T) {
 	status, _ := s.threads.GetStatus(childID)
 	if status != StatusStopped {
 		t.Fatalf("final status: got %q, want %q", status, StatusStopped)
+	}
+}
+
+// TestDelegatedTaskNoEvents verifies that a delegated task with emitEvents=false
+// completes without blocking on the events channel, and the events channel
+// has no items in it.
+func TestDelegatedTaskNoEvents(t *testing.T) {
+	sockPath := startLLMServer(t, "Quick result")
+
+	s := newTestSystem(t, sockPath, "explorer", "You are an explorer agent.")
+
+	parentID := s.store.NewThread()
+	childID := store.ChildThreadID(parentID)
+
+	// emitEvents=false — simulates delegate_task
+	managed := s.threads.SpawnChild(
+		"Do something quick",
+		"explorer",
+		childID,
+		parentID,
+		false,
+	)
+
+	// Wait for completion.
+	done := make(chan struct{})
+	go func() {
+		managed.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for child thread to complete")
+	}
+
+	// Status should be stopped.
+	status, ok := s.threads.GetStatus(childID)
+	if !ok {
+		t.Fatal("child thread not found")
+	}
+	if status != StatusStopped {
+		t.Fatalf("expected stopped, got %q", status)
+	}
+
+	// Events channel should have no items (nothing was emitted).
+	count := 0
+	for event := range managed.Events {
+		if event.Type != "" {
+			count++
+		}
+	}
+	if count != 0 {
+		t.Fatalf("expected 0 events for delegated task, got %d", count)
 	}
 }

@@ -1,6 +1,8 @@
 -- tools/glob.lua
 -- Glob tool: find files matching a pattern, respecting .gitignore.
 
+local string = require("string")
+
 local pattern = args.pattern
 if not pattern or pattern == "" then
     result("Error: missing required argument: pattern")
@@ -18,11 +20,11 @@ if not show_hidden then
 end
 
 -- Bash script: find, strip base prefix, match pattern, optionally filter ignores.
-local script = string.format([[find '%s' %s 2>/dev/null | while IFS= read -r filepath; do
+local script = string.format([==[find '%s' %s 2>/dev/null | while IFS= read -r filepath; do
     rel="${filepath#%s/}"
     [ "$rel" = "." ] && continue
     [[ "$rel" == %s ]] || continue
-]], base, find_flags, base, pattern)
+]==], base, find_flags, base, pattern)
 
 if respect_ignore then
     -- Skip files ignored by git (if in a git repo).
