@@ -56,6 +56,8 @@ end
 -- Extract two comma-or-space-separated integers from a @@ header line.
 -- Parses manually since string.match is unavailable.
 local function parse_hunk_header(line)
+    -- Only a real hunk header may be parsed; anything else falls through.
+    if string.sub(line, 1, 2) ~= "@@" then return nil, nil, nil, nil end
     -- Expected format: "@@ -OLD_START[,OLD_LEN] +NEW_START[,NEW_LEN] @@"
     local dash_pos = string.find(line, "-", 1, true)
     if not dash_pos then return nil, nil, nil, nil end
@@ -217,7 +219,11 @@ local function apply_patch(file_content, diff_content)
         end
     end
 
-    return table.concat(file_lines, "\n") .. "\n"
+    local result_str = table.concat(file_lines, "\n")
+    if string.sub(file_content, -1) == "\n" then
+        result_str = result_str .. "\n"
+    end
+    return result_str
 end
 
 local function execute(file_path, diff_content)

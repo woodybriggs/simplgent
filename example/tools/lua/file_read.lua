@@ -27,25 +27,19 @@ end
 local offset = tonumber(args.offset) or 0
 local limit = tonumber(args.limit) or 0
 
--- Iterate directly with f:lines() to avoid nil issues; skip lines before offset (1-based)
+-- Stream line-by-line: skip lines before offset (1-based), collect up to limit,
+-- and stop reading as soon as the limit is reached (don't load the rest).
 local collected = {}
 local line_num = 0
 for line in f:lines() do
     line_num = line_num + 1
     if line_num >= offset then
         collected[#collected + 1] = string.format("%4d | %s", line_num, line)
+        if limit > 0 and #collected >= limit then
+            break
+        end
     end
 end
 f:close()
-
--- Apply limit if specified
-if limit > 0 and #collected > limit then
-    local end_idx = limit
-    local sliced = {}
-    for i = 1, end_idx do
-        sliced[i] = collected[i]
-    end
-    collected = sliced
-end
 
 result(table.concat(collected, "\n"))

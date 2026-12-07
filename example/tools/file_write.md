@@ -8,24 +8,26 @@ args:
   content:
     type: string
     description: The content to write to the file
-  append:
-    type: boolean
-    description: If true, append to the file instead of overwriting
+  mode:
+    type: string
+    description: Write mode, "overwrite" (default) or "append"
+script: lua/file_write.lua
 ---
 
 ## File Write Tool
 
-Write content to a file on disk.
+Write content to a file on disk. Paths are restricted to the working directory.
 
 ### Examples
 - Write file: `{"path": "main.go", "content": "package main\n..."}`
-- Append to file: `{"path": "log.txt", "content": "new line\n", "append": true}`
+- Overwrite file: `{"path": "main.go", "content": "package main\n...", "mode": "overwrite"}`
+- Append to file: `{"path": "log.txt", "content": "new line\n", "mode": "append"}`
 
 ### Notes
 - Creates parent directories if needed
-- Overwrites existing files unless append is true
+- `mode` defaults to "overwrite"; use "append" to add to an existing file
 
 ### When to use
 - Use when you want to create a file that does not exist yet
 - Use when you want to append to a file that already exists
-- Do not use when you want to edit a file, prefer edit file or file edit tools instead 
+- Do not use when you want to edit a file, prefer edit file or file edit tools instead

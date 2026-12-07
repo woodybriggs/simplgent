@@ -29,4 +29,5 @@ Read the contents of a file from disk.
 - Read 50 lines: `{"path": "main.go", "limit": 50}`
 
 ### Notes
-- Large files may be truncated
+- Reads stream line by line and stop at `limit` lines (no full-file load); output is never silently truncated beyond what `limit`/`offset` specify.
+- Output lines are prefixed with `%4d | ` — a zero-padded 4-width line number, `" | "`, then the line content (e.g. `   1 | local x = 1`).

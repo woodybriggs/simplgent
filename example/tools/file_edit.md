@@ -27,7 +27,7 @@ policy:
 
 Modifies a file using standard unified diff format. The diff must include hunk headers (`@@ -line,count +line,count @@`) and matching context lines so the file can be patched accurately.
 
-The tool performs a dry run before applying changes. If the patch fails to match (e.g., the file has changed since you last read it), it will return an error.
+The tool computes the full result in memory and writes atomically — no partial edits on failure. If the patch fails to match (e.g., the file has changed since you last read it), it will return an error.
 
 ### Workflow
 

@@ -26,7 +26,7 @@ type Tool struct {
 
 // ToolDefinition is the OpenAI-compatible tool schema sent to the LLM.
 type ToolDefinition struct {
-	Type     string       `json:"type"`
+	Type     string      `json:"type"`
 	Function FunctionDef `json:"function"`
 }
 
@@ -152,6 +152,8 @@ func (r *Registry) LoadFromMarkdown(path string) error {
 			}
 			tool.Gatekeeper = &BashGatekeeper{Policy: bp}
 		}
+	// Deprecated: file_write now dispatches to Lua (example/tools/lua/file_write.lua)
+	// via the script: frontmatter; this case is unreachable when that .md is present.
 	case "file_write":
 		tool.Execute = executeFileWrite
 	default:
@@ -186,6 +188,8 @@ func executeBash(args map[string]any) (string, error) {
 	return strings.TrimSpace(string(out)), nil
 }
 
+// Deprecated: use the Lua implementation at tools/lua/file_write.lua, which
+// enforces working-directory containment via lib/pathcheck.lua.
 func executeFileWrite(args map[string]any) (string, error) {
 	path, _ := args["path"].(string)
 	if path == "" {

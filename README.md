@@ -203,8 +203,8 @@ Explain to the LLM when and how to use this tool.
 ```
 
 Then register the execution logic in `internal/tools/tool.go` by adding a case
-to the tool creation switch. This is the path for built-in tools like `bash` and
-`file_write`.
+to the tool creation switch. This is the path for built-in tools like `bash`
+(`file_write` is now Lua-backed — see below).
 
 ### 2. Lua-backed tool (recommended)
 
