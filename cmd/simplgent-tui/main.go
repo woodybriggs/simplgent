@@ -1,72 +1,201 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"flag"
 	"fmt"
 	"log"
 	"simplgent"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	xansi "github.com/charmbracelet/x/ansi"
 )
 
-// --- Styles ---
+// --- Palette ---
+
+const (
+	colAccent  = "#7C5CFF" // violet
+	colAccent2 = "#00E5C7" // aqua
+	colPink    = "#FF5CAA"
+	colAmber   = "#FFB547"
+	colGreen   = "#5CFF9D"
+	colRed     = "#FF5C6C"
+	colText    = "#E8E6F2"
+	colDim     = "#6C6A85"
+	colFaint   = "#3A3856"
+	colCode    = "#9AE6B4"
+)
 
 var (
-	titleStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FFFDF5")).
-			Background(lipgloss.Color("#25A185")).
-			Padding(0, 1)
+	dimStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color(colDim))
+	faintStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(colFaint))
+	textStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color(colText))
+	codeStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color(colCode))
+	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color(colRed)).Bold(true)
 
-	userStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("62"))
+	userBar      = lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent2)).Bold(true)
+	assistantBar = lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Bold(true)
+	toolBar      = lipgloss.NewStyle().Foreground(lipgloss.Color(colAmber))
+	toolName     = lipgloss.NewStyle().Foreground(lipgloss.Color(colAmber)).Bold(true)
 
-	assistantStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("170"))
+	keyStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color(colText)).Background(lipgloss.Color(colFaint)).Padding(0, 1)
+	keyDescStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(colDim))
 
-	toolCallStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("241")).
-			Italic(true)
+	panelTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colText))
 
-	errStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("9"))
-
-	// Task list styles
-	taskHeaderStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("#FFFDF5")).
-			Background(lipgloss.Color("#25A185")).
-			Padding(0, 1).
-			Bold(true)
-
-	taskRunningStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("46"))
-
-	taskAgentStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("170"))
-
-	taskSelectedStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color("#FFFDF5")).
-				Background(lipgloss.Color("#25A185"))
-
-	taskCursorStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("46")).
-			Bold(true)
-
-	focusActive = lipgloss.NewStyle().
-			Border(lipgloss.NormalBorder(), true, true, true, true).
-			BorderForeground(lipgloss.Color("#25A185"))
-
-	focusInactive = lipgloss.NewStyle().
-			Border(lipgloss.NormalBorder(), true, true, true, true).
-			BorderForeground(lipgloss.Color("241"))
-
-	inputLabelStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color("241")).
-			Italic(true)
+	keyArgStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(colAmber))
 )
+
+var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+
+// --- Helpers ---
+
+func hexToRGB(h string) (int, int, int) {
+	var r, g, b int
+	fmt.Sscanf(strings.TrimPrefix(h, "#"), "%02x%02x%02x", &r, &g, &b)
+	return r, g, b
+}
+
+// gradient renders s with a horizontal colour gradient from a to b.
+func gradient(s, a, b string, bold bool) string {
+	runes := []rune(s)
+	if len(runes) == 0 {
+		return ""
+	}
+	r1, g1, b1 := hexToRGB(a)
+	r2, g2, b2 := hexToRGB(b)
+	var sb strings.Builder
+	for i, r := range runes {
+		t := 0.0
+		if len(runes) > 1 {
+			t = float64(i) / float64(len(runes)-1)
+		}
+		c := fmt.Sprintf("#%02x%02x%02x",
+			int(float64(r1)+(float64(r2-r1))*t),
+			int(float64(g1)+(float64(g2-g1))*t),
+			int(float64(b1)+(float64(b2-b1))*t))
+		sb.WriteString(lipgloss.NewStyle().Foreground(lipgloss.Color(c)).Bold(bold).Render(string(r)))
+	}
+	return sb.String()
+}
+
+func wrap(text string, width int) string {
+	if width < 1 {
+		return text
+	}
+	return lipgloss.NewStyle().Width(width).Render(text)
+}
+
+func trimLines(s string) []string {
+	return strings.Split(strings.TrimRight(s, "\n"), "\n")
+}
+
+// withBar prefixes every line of block with a coloured bar.
+func withBar(block string, bar lipgloss.Style, glyph string) string {
+	lines := trimLines(block)
+	for i, l := range lines {
+		lines[i] = bar.Render(glyph) + " " + l
+	}
+	return strings.Join(lines, "\n")
+}
+
+// renderBody renders a message's markdown, reusing the cached output when
+// neither the content nor the width has changed since the last render.
+func renderBody(msg *message, width int) string {
+	if msg.rendered == "" || msg.renderedSrc != msg.content || msg.renderedW != width {
+		msg.rendered = renderMarkdown(msg.content, width)
+		msg.renderedSrc = msg.content
+		msg.renderedW = width
+	}
+	return msg.rendered
+}
+
+// parseToolArgs decodes a tool call's raw JSON arguments into sorted keys and
+// display strings. ok is false when raw is not a JSON object.
+func parseToolArgs(raw string) (keys []string, vals map[string]string, ok bool) {
+	var args map[string]any
+	if json.Unmarshal([]byte(raw), &args) != nil {
+		return nil, nil, false
+	}
+	vals = make(map[string]string, len(args))
+	for k, a := range args {
+		v, isStr := a.(string)
+		if !isStr {
+			b, _ := json.Marshal(a)
+			v = string(b)
+		}
+		vals[k] = strings.ReplaceAll(v, "\t", "    ")
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys, vals, true
+}
+
+// inlineToolArgs renders the arguments as " k=v k=v" when they are all
+// single-line and fit in width. An empty argument list fits trivially.
+func inlineToolArgs(raw string, width int) (string, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "{}" || raw == "null" {
+		return "", true
+	}
+	keys, vals, ok := parseToolArgs(raw)
+	if !ok {
+		return "", false
+	}
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		if strings.Contains(vals[k], "\n") {
+			return "", false
+		}
+		parts[i] = k + "=" + vals[k]
+	}
+	one := strings.Join(parts, " ")
+	if lipgloss.Width(one) > width {
+		return "", false
+	}
+	return " " + dimStyle.Render(one), true
+}
+
+// formatToolArgs lays out the arguments in full as a block, wrapped to
+// width: "key: value" when the value is one short line, otherwise a "key:"
+// line with the value wrapped beneath.
+func formatToolArgs(raw string, width int) []string {
+	width = max(width, 10)
+	keys, vals, ok := parseToolArgs(raw)
+	if !ok {
+		return wrapPlain(raw, width) // not an object: show it verbatim
+	}
+	var out []string
+	for _, k := range keys {
+		v := vals[k]
+		if !strings.Contains(v, "\n") && lipgloss.Width(k+": "+v) <= width {
+			out = append(out, keyArgStyle.Render(k+":")+" "+dimStyle.Render(v))
+			continue
+		}
+		out = append(out, keyArgStyle.Render(k+":"))
+		for _, l := range wrapPlain(v, width-2) {
+			out = append(out, "  "+l)
+		}
+	}
+	return out
+}
+
+// wrapPlain wraps unstyled text to width (breaking long words) and dims it.
+func wrapPlain(s string, width int) []string {
+	lines := strings.Split(xansi.Wrap(strings.TrimRight(s, "\n"), width, ""), "\n")
+	for i, l := range lines {
+		lines[i] = dimStyle.Render(l)
+	}
+	return lines
+}
 
 // --- Focus ---
 
@@ -81,9 +210,19 @@ const (
 // --- Types ---
 
 type message struct {
-	role    string
+	role    string // user, assistant, tool, swap
 	content string
-	isDone  bool
+	args    string // tool call arguments, raw JSON
+	result  string // tool result, once received
+	callID  string
+	agent   string
+	done    bool
+	isErr   bool
+
+	// markdown render cache
+	rendered    string
+	renderedSrc string
+	renderedW   int
 }
 
 type taskEntry struct {
@@ -121,10 +260,23 @@ type model struct {
 	width     int
 	height    int
 
-	// Layout
+	agent      string
+	frame      int
+	started    time.Time
+	toolCalls  int
+	turns      int
+	followTail bool
+
 	focus        focusArea
 	tasks        []taskEntry
 	selectedTask int
+
+	cancel context.CancelFunc // stops the running turn; nil when idle
+
+	// thread picker (ctrl+r)
+	picking    bool
+	threadList []simplgent.ThreadInfo
+	pickSel    int
 }
 
 func initialModel() *model {
@@ -135,31 +287,43 @@ func initialModel() *model {
 	}
 
 	ti := textinput.New()
-	ti.Placeholder = "Send a message..."
-	ti.CharLimit = 1000
+	ti.Placeholder = "Ask anything, delegate everything…"
+	ti.Prompt = ""
+	ti.CharLimit = 4000
 	ti.Width = 80
+	ti.PlaceholderStyle = dimStyle
+	ti.TextStyle = textStyle
+	ti.Cursor.Style = lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent2))
+	ti.Focus()
 
 	return &model{
-		system: system,
-		input:  ti,
-		logs:   lb,
-		focus:  focusInput,
+		system:     system,
+		input:      ti,
+		logs:       lb,
+		focus:      focusInput,
+		followTail: true,
 	}
+}
+
+type tickMsg time.Time
+type pollMsg struct{}
+type threadUpdateMsg struct {
+	notifications []simplgent.Notification
+}
+type streamMsg struct {
+	event simplgent.StreamEvent
+}
+
+func tick() tea.Cmd {
+	return tea.Tick(80*time.Millisecond, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+func pollLater(s *simplgent.System) tea.Cmd {
+	return tea.Tick(400*time.Millisecond, func(time.Time) tea.Msg { return pollMsg{} })
 }
 
 func (m *model) Init() tea.Cmd {
-	return tea.Batch(textinput.Blink, pollThreadNotifications(m.system))
-}
-
-func pollThreadNotifications(s *simplgent.System) tea.Cmd {
-	return func() tea.Msg {
-		notifs := s.Threads().DrainNotifications()
-		return threadUpdateMsg{notifications: notifs}
-	}
-}
-
-type threadUpdateMsg struct {
-	notifications []simplgent.Notification
+	return tea.Batch(textinput.Blink, pollLater(m.system))
 }
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -172,8 +336,32 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.recalcLayout()
 		m.updateViewportContent()
 
+	case tickMsg:
+		m.frame++
+		if m.streaming {
+			return m, tick()
+		}
+		return m, nil
+
+	case pollMsg:
+		m.refreshTasks()
+		return m, pollLater(m.system)
+
 	case tea.KeyMsg:
+		if m.picking {
+			return m, m.updatePicker(msg)
+		}
 		switch msg.Type {
+		case tea.KeyCtrlR:
+			if !m.streaming {
+				m.openPicker()
+			}
+			return m, nil
+		case tea.KeyCtrlN:
+			if !m.streaming {
+				m.newThread()
+			}
+			return m, nil
 		case tea.KeyTab:
 			switch m.focus {
 			case focusChat:
@@ -186,8 +374,14 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.focus = focusChat
 				m.input.Blur()
 			}
+			return m, tea.Batch(cmds...)
 		case tea.KeyCtrlC:
 			return m, tea.Quit
+		case tea.KeyCtrlL:
+			m.messages = nil
+			m.err = nil
+			m.updateViewportContent()
+			return m, nil
 		case tea.KeyUp, tea.KeyDown:
 			if m.focus == focusTasks && len(m.tasks) > 0 {
 				if msg.Type == tea.KeyUp {
@@ -207,66 +401,41 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if m.focus == focusInput && !m.streaming {
 				text := m.input.Value()
 				if strings.TrimSpace(text) != "" {
-					m.messages = append(m.messages, message{
-						role:    "user",
-						content: text,
-						isDone:  true,
-					})
+					m.messages = append(m.messages, message{role: "user", content: text, done: true})
 					m.input.Reset()
-					cmds = append(cmds, m.sendMessageCmd(text))
+					m.err = nil
+					m.streaming = true
+					m.started = time.Now()
+					m.turns++
+					m.followTail = true
+					m.updateViewportContent()
+					m.sendMessage(text)
+					return m, tick()
 				}
-				return m, tea.Batch(cmds...)
+				return m, nil
 			}
 			if m.focus == focusTasks && len(m.tasks) > 0 {
-				selected := m.tasks[m.selectedTask]
-				m.switchToThread(selected.id)
+				m.switchToThread(m.tasks[m.selectedTask].id)
 				return m, nil
 			}
 		case tea.KeyEsc:
+			// Stop the running turn. Only the agent talking to the user (and
+			// any agent it is consulting via do_task) stops; delegated
+			// background tasks keep running.
+			if m.streaming && m.cancel != nil {
+				m.cancel()
+				return m, nil
+			}
 			if m.focus != focusInput {
 				m.focus = focusInput
-				cmds = append(cmds, m.input.Focus())
-				return m, tea.Batch(cmds...)
+				return m, m.input.Focus()
 			}
 		}
 
 	case streamMsg:
-		switch msg.event.Type {
-		case "text":
-			// Concatenate into the last assistant message if one is open.
-			if len(m.messages) > 0 && m.messages[len(m.messages)-1].role == "assistant" && !m.messages[len(m.messages)-1].isDone {
-				m.messages[len(m.messages)-1].content += msg.event.Content
-			} else {
-				m.messages = append(m.messages, message{
-					role:    "assistant",
-					content: msg.event.Content,
-				})
-			}
-		case "tool_call":
-			m.messages = append(m.messages, message{
-				role:    "tool_call",
-				content: msg.event.ToolName,
-			})
-		case "tool_result":
-			m.messages = append(m.messages, message{
-				role:    "tool_result",
-				content: msg.event.Result,
-			})
-		case "error":
-			m.err = fmt.Errorf("%s", msg.event.Error)
-			m.streaming = false
-		case "done":
-			if len(m.messages) > 0 {
-				m.messages[len(m.messages)-1].isDone = true
-			}
-			m.streaming = false
-		}
+		m.handleEvent(msg.event)
 		m.updateViewportContent()
 		return m, nil
-
-	case threadUpdateMsg:
-		m.refreshTasks()
-		return m, pollThreadNotifications(m.system)
 	}
 
 	if m.focus == focusInput {
@@ -274,22 +443,96 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.input, cmd = m.input.Update(msg)
 		cmds = append(cmds, cmd)
 	}
-
-	var vpCmd tea.Cmd
-	m.vp, vpCmd = m.vp.Update(msg)
-	cmds = append(cmds, vpCmd)
+	if _, isKey := msg.(tea.KeyMsg); !isKey || m.focus == focusChat {
+		var vpCmd tea.Cmd
+		m.vp, vpCmd = m.vp.Update(msg)
+		cmds = append(cmds, vpCmd)
+		m.followTail = m.vp.AtBottom()
+	}
 
 	return m, tea.Batch(cmds...)
+}
+
+func (m *model) updatePicker(msg tea.KeyMsg) tea.Cmd {
+	switch msg.String() {
+	case "ctrl+c":
+		return tea.Quit
+	case "esc", "ctrl+r":
+		m.picking = false
+	case "up", "k":
+		m.movePicker(-1)
+	case "down", "j":
+		m.movePicker(1)
+	case "pgup":
+		m.movePicker(-5)
+	case "pgdown":
+		m.movePicker(5)
+	case "enter":
+		m.picking = false
+		if len(m.threadList) > 0 {
+			if err := m.loadThread(m.threadList[m.pickSel].ID); err != nil {
+				m.err = err
+				m.updateViewportContent()
+			}
+		}
+		m.focus = focusInput
+		return m.input.Focus()
+	}
+	return nil
+}
+
+func (m *model) handleEvent(ev simplgent.StreamEvent) {
+	switch ev.Type {
+	case "text":
+		if n := len(m.messages); n > 0 && m.messages[n-1].role == "assistant" && !m.messages[n-1].done {
+			m.messages[n-1].content += ev.Content
+		} else {
+			m.messages = append(m.messages, message{role: "assistant", content: ev.Content, agent: m.agent})
+		}
+	case "tool_call":
+		if n := len(m.messages); n > 0 && m.messages[n-1].role == "assistant" {
+			m.messages[n-1].done = true
+		}
+		m.toolCalls++
+		m.messages = append(m.messages, message{
+			role:    "tool",
+			content: ev.ToolName,
+			args:    ev.Arguments,
+			callID:  ev.ToolCallID,
+		})
+	case "tool_result":
+		for i := len(m.messages) - 1; i >= 0; i-- {
+			if m.messages[i].role == "tool" && m.messages[i].callID == ev.ToolCallID {
+				m.messages[i].result = ev.Result
+				m.messages[i].done = true
+				break
+			}
+		}
+	case "agent_swap":
+		m.agent = ev.Agent
+		m.messages = append(m.messages, message{role: "swap", content: ev.Agent, done: true})
+	case "error":
+		m.err = fmt.Errorf("%s", ev.Error)
+		m.endTurn()
+	case "canceled":
+		for i := range m.messages {
+			m.messages[i].done = true
+		}
+		m.messages = append(m.messages, message{role: "note", content: "turn canceled", done: true})
+		m.endTurn()
+	case "done":
+		if n := len(m.messages); n > 0 {
+			m.messages[n-1].done = true
+		}
+		m.endTurn()
+	}
 }
 
 func (m *model) refreshTasks() {
 	threads := m.system.Threads().Active()
 	m.tasks = m.tasks[:0]
 	for _, t := range threads {
-		m.tasks = append(m.tasks, taskEntry{
-			id:    t.ID,
-			agent: t.Agent,
-		})
+		m.tasks = append(m.tasks, taskEntry{id: t.ID, agent: t.Agent})
 	}
 	if m.selectedTask >= len(m.tasks) {
 		m.selectedTask = max(0, len(m.tasks)-1)
@@ -297,61 +540,37 @@ func (m *model) refreshTasks() {
 }
 
 func (m *model) switchToThread(threadID string) {
-	m.threadID = threadID
-	m.updateViewportContent()
+	if err := m.loadThread(threadID); err != nil {
+		m.err = err
+		m.updateViewportContent()
+	}
 	m.focus = focusChat
 	m.input.Blur()
 }
 
-type pos struct {
-	x int
-	y int
-}
+// --- Layout ---
 
-type size struct {
-	w int
-	h int
-}
+const (
+	headerH = 2 // title line + rule
+	footerH = 1 // key hints
+	inputH  = 3 // border + one line + border
+)
 
-type rect struct {
-	pos
-	size
-}
-
-// layout calculates the panel dimensions.
 type layout struct {
-	chat rect
-	task rect
-	inpt rect
+	chatW, sideW int // outer widths (including border)
+	bodyH        int // outer height of the chat / side panels
 }
 
 func (m *model) calcLayout() layout {
 	l := layout{}
-
-	totalW := m.width
-	totalH := m.height
-
-	topArea := rect{
-		pos:  pos{x: 0, y: 0},
-		size: size{w: totalW, h: int(float64(totalH) * 0.8)},
+	l.bodyH = m.height - headerH - footerH - inputH
+	if l.bodyH < 5 {
+		l.bodyH = 5
 	}
-
-	l.inpt = rect{
-		pos:  pos{x: 0, y: topArea.h},
-		size: size{w: totalW, h: totalH - topArea.h},
+	if m.width >= 90 {
+		l.sideW = min(max(m.width*28/100, 26), 38)
 	}
-
-	leftW := int(float64(totalW) * 0.7)
-	l.chat = rect{
-		pos:  pos{x: 0, y: 0},
-		size: size{w: leftW, h: topArea.h},
-	}
-
-	l.task = rect{
-		pos:  pos{x: leftW, y: 0},
-		size: size{w: totalW - leftW, h: topArea.h},
-	}
-
+	l.chatW = m.width - l.sideW
 	return l
 }
 
@@ -360,17 +579,9 @@ func (m *model) recalcLayout() {
 		return
 	}
 	l := m.calcLayout()
-
-	// Viewport inner size: panel minus borders (2w) and title (1h) + border (2h).
-	vpW := l.chat.w - 2
-	vpH := l.chat.h - 3
-	if vpW < 1 {
-		vpW = 1
-	}
-	if vpH < 1 {
-		vpH = 1
-	}
-
+	// border (2) + padding (2) wide; border (2) + title row (1) high.
+	vpW := max(l.chatW-4, 1)
+	vpH := max(l.bodyH-3, 1)
 	if m.vp.Width == 0 {
 		m.vp = viewport.New(vpW, vpH)
 		m.vp.MouseWheelEnabled = true
@@ -378,9 +589,10 @@ func (m *model) recalcLayout() {
 		m.vp.Width = vpW
 		m.vp.Height = vpH
 	}
-
-	m.input.Width = l.inpt.w - 4
+	m.input.Width = max(m.width-8, 10)
 }
+
+// --- Rendering ---
 
 func (m *model) updateViewportContent() {
 	w := m.vp.Width
@@ -389,153 +601,322 @@ func (m *model) updateViewportContent() {
 	}
 
 	var sb strings.Builder
-	for _, msg := range m.messages {
+	if len(m.messages) == 0 && m.err == nil {
+		sb.WriteString(m.welcome(w, max(m.vp.Height, 10)))
+	}
+
+	for i := range m.messages {
+		msg := &m.messages[i]
+		if i > 0 && msg.role != "tool" {
+			sb.WriteString("\n")
+		}
 		switch msg.role {
 		case "user":
-			sb.WriteString(userStyle.Render("You: ") + wordWrap(msg.content, w-5) + "\n")
+			head := userBar.Render("YOU")
+			sb.WriteString(head + "\n" + withBar(renderBody(msg, w-2), userBar, "┃") + "\n")
 		case "assistant":
-			sb.WriteString(assistantStyle.Render("Bot: ") + wordWrap(msg.content, w-5) + "\n")
-		case "tool_call":
-			sb.WriteString(toolCallStyle.Render("Tool: "+msg.content) + "\n")
-		case "tool_result":
-			sb.WriteString(toolCallStyle.Render("Result: "+msg.content) + "\n")
+			name := msg.agent
+			if name == "" {
+				name = "agent"
+			}
+			head := assistantBar.Render("◆ " + strings.ToUpper(name))
+			if !msg.done && m.streaming {
+				head += " " + dimStyle.Render("streaming…")
+			}
+			sb.WriteString(head + "\n" + withBar(renderBody(msg, w-2), assistantBar, "┃") + "\n")
+		case "tool":
+			sb.WriteString(m.renderTool(msg, w) + "\n")
+		case "note":
+			label := " ⋯ " + msg.content + " "
+			side := max((w-lipgloss.Width(label))/2, 2)
+			rule := faintStyle.Render(strings.Repeat("─", side))
+			sb.WriteString(rule + dimStyle.Render(label) + rule + "\n")
+		case "swap":
+			label := " ⇄ swapped to " + msg.content + " "
+			side := max((w-lipgloss.Width(label))/2, 2)
+			rule := faintStyle.Render(strings.Repeat("─", side))
+			sb.WriteString("\n" + rule + lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent)).Render(label) + rule + "\n")
 		}
 	}
 
+	if m.streaming {
+		sb.WriteString("\n" + lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent2)).Render(spinnerFrames[m.frame%len(spinnerFrames)]) +
+			" " + dimStyle.Render("working"))
+	}
 	if m.err != nil {
-		sb.WriteString(errStyle.Render("Error: "+m.err.Error()) + "\n")
+		sb.WriteString("\n" + errStyle.Render("✖ "+m.err.Error()) + "\n")
 	}
 
 	m.vp.SetContent(sb.String())
-	m.vp.GotoBottom()
+	if m.followTail {
+		m.vp.GotoBottom()
+	}
 }
 
-func wordWrap(text string, width int) string {
-	if width <= 0 {
-		return text
+func (m *model) renderTool(msg *message, w int) string {
+	icon := toolBar.Render("⚙")
+	if msg.done {
+		icon = lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen)).Render("✓")
+	} else {
+		icon = toolBar.Render(spinnerFrames[m.frame%len(spinnerFrames)])
 	}
-	lines := strings.Split(text, "\n")
-	var out []string
-	for _, line := range lines {
-		for len(line) > width {
-			out = append(out, line[:width])
-			line = line[width:]
+	line := "  " + icon + " " + toolName.Render(msg.content)
+	// Arguments are always shown in full: on the same line when they fit,
+	// otherwise as an indented block below. Cached, since they can be long
+	// (e.g. file contents) and the view re-renders on every stream event.
+	if msg.renderedSrc != msg.args || msg.renderedW != w {
+		if one, ok := inlineToolArgs(msg.args, w-lipgloss.Width(line)-1); ok {
+			msg.rendered = one
+		} else {
+			var sb strings.Builder
+			for _, l := range formatToolArgs(msg.args, w-6) {
+				sb.WriteString("\n      " + l)
+			}
+			msg.rendered = sb.String()
 		}
-		out = append(out, line)
+		msg.renderedSrc, msg.renderedW = msg.args, w
 	}
-	return strings.Join(out, "\n")
+	line += msg.rendered
+	if msg.result == "" {
+		return line
+	}
+	rl := trimLines(msg.result)
+	shown := rl
+	extra := 0
+	if len(shown) > 3 {
+		shown = shown[:3]
+		extra = len(rl) - 3
+	}
+	var sb strings.Builder
+	sb.WriteString(line)
+	for _, l := range shown {
+		sb.WriteString("\n    " + faintStyle.Render("│ ") + dimStyle.Render(wrapOneLine(l, w-8)))
+	}
+	if extra > 0 {
+		sb.WriteString("\n    " + faintStyle.Render("│ ") + faintStyle.Render(fmt.Sprintf("… +%d more lines", extra)))
+	}
+	return sb.String()
 }
 
-// --- View ---
+func wrapOneLine(s string, width int) string {
+	r := []rune(s)
+	if width < 4 {
+		width = 4
+	}
+	if len(r) > width {
+		return string(r[:width-1]) + "…"
+	}
+	return s
+}
+
+var logo = []string{
+	` ┏━┓╻┏┳┓┏━┓╻  ┏━╸┏━╸┏┓╻╺┳╸`,
+	` ┗━┓┃┃┃┃┣━┛┃  ┃╺┓┣╸ ┃┗┫ ┃ `,
+	` ┗━┛╹╹ ╹╹  ┗━╸┗━┛┗━╸╹ ╹ ╹ `,
+}
+
+func (m *model) welcome(w, h int) string {
+	var lines []string
+	for i, l := range logo {
+		_ = i
+		lines = append(lines, gradient(l, colAccent, colAccent2, true))
+	}
+	lines = append(lines, "", dimStyle.Render("a multi-agent orchestra, driven by markdown"), "")
+	names := m.system.AgentNames()
+	sort.Strings(names)
+	if len(names) > 0 {
+		var chips []string
+		for _, n := range names {
+			chips = append(chips, lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Render("◆ "+n))
+		}
+		lines = append(lines, dimStyle.Render("agents  ")+strings.Join(chips, "  "))
+	}
+	lines = append(lines, "", dimStyle.Render("type below and press ")+keyStyle.Render("enter"))
+	block := lipgloss.JoinVertical(lipgloss.Center, lines...)
+	return lipgloss.Place(w, h-2, lipgloss.Center, lipgloss.Center, block)
+}
+
+func (m *model) panel(title, body string, w, h int, active bool, accent string) string {
+	border := lipgloss.Color(colFaint)
+	if active {
+		border = lipgloss.Color(accent)
+	}
+	t := panelTitle.Render(title)
+	if active {
+		t = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(accent)).Render(title)
+	}
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(border).
+		Padding(0, 1).
+		Width(max(w-2, 1)).
+		Height(max(h-2, 1)).
+		MaxHeight(h).
+		Render(t + "\n" + body)
+}
 
 func (m *model) View() string {
 	if m.width == 0 {
 		return "Initializing..."
 	}
-
 	l := m.calcLayout()
 
-	// --- Chat panel (fixed size) ---
-	chatInner := m.vp.View()
-	chatBorder := focusActive
-	if m.focus != focusChat {
-		chatBorder = focusInactive
+	// --- Header ---
+	brand := gradient("◆ SIMPLGENT", colAccent, colAccent2, true)
+	agent := m.agent
+	if agent == "" {
+		agent = "—"
 	}
-	chatThread := titleStyle.Render(" Chat ") + "\n" + chatInner
-	chatBox := chatBorder.Render(chatThread)
-
-	// --- Task panel (fixed size) ---
-	taskContent := m.renderTaskList(l.task.w-2, l.task.h-3)
-	taskBorder := focusActive
-	if m.focus != focusTasks {
-		taskBorder = focusInactive
+	status := dimStyle.Render("● idle")
+	if m.streaming {
+		status = lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent2)).Render(spinnerFrames[m.frame%len(spinnerFrames)]) +
+			" " + lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent2)).Render(fmt.Sprintf("working %ds", int(time.Since(m.started).Seconds())))
 	}
-	taskPanel := taskHeaderStyle.Render(" Tasks ") + "\n" + taskContent
-	taskBox := taskBorder.Render(taskPanel)
-
-	// --- Top row: join side by side ---
-	topRow := lipgloss.JoinHorizontal(lipgloss.Top, chatBox, taskBox)
-
-	// --- Bottom: input ---
-	inputBorder := focusActive
-	if m.focus != focusInput {
-		inputBorder = focusInactive
+	thread := "new thread"
+	if m.threadID != "" {
+		thread = "thread " + m.threadID[:min(8, len(m.threadID))]
 	}
-	hint := inputLabelStyle.Render("(tab focus \u2022 enter send \u2022 esc back)")
-	inputLine := m.input.View()
-	bottomBox := inputBorder.Render(inputLine + "\n" + hint)
+	left := brand + "  " + dimStyle.Render(thread) + "  " + lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Render("◆ "+agent)
+	right := status
+	gap := max(m.width-lipgloss.Width(left)-lipgloss.Width(right)-1, 1)
+	header := left + strings.Repeat(" ", gap) + right
+	rule := gradient(strings.Repeat("━", m.width), colAccent, colAccent2, false)
 
-	finalGrid := lipgloss.JoinVertical(lipgloss.Left, topRow, bottomBox)
+	// --- Chat ---
+	chatTitle := "CHAT"
+	chat := m.panel(chatTitle, m.vp.View(), l.chatW, l.bodyH, m.focus == focusChat, colAccent)
+	if m.focus == focusInput {
+		chat = m.panel(chatTitle, m.vp.View(), l.chatW, l.bodyH, false, colAccent)
+	}
+	if m.picking {
+		chat = m.panel("RESUME THREAD", m.renderPicker(m.vp.Width, m.vp.Height), l.chatW, l.bodyH, true, colAccent2)
+	}
 
-	return finalGrid
+	body := chat
+	if l.sideW > 0 {
+		side := m.renderSide(l)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, chat, side)
+	}
+
+	// --- Input ---
+	prompt := lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent2)).Bold(true).Render("❯ ")
+	if m.streaming {
+		prompt = dimStyle.Render("… ")
+	}
+	inBorder := lipgloss.Color(colFaint)
+	if m.focus == focusInput {
+		inBorder = lipgloss.Color(colAccent2)
+	}
+	inputBox := lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(inBorder).
+		Padding(0, 1).
+		Width(max(m.width-2, 1)).
+		Render(prompt + m.input.View())
+
+	// --- Footer ---
+	escHint := "input"
+	if m.streaming {
+		escHint = "stop"
+	}
+	hints := []struct{ k, d string }{
+		{"tab", "focus"}, {"enter", "send"}, {"esc", escHint}, {"↑↓", "tasks"}, {"pgup/pgdn", "scroll"}, {"^r", "resume"}, {"^n", "new"}, {"^l", "clear"}, {"^c", "quit"},
+	}
+	var hp []string
+	for _, h := range hints {
+		hp = append(hp, keyStyle.Render(h.k)+" "+keyDescStyle.Render(h.d))
+	}
+	footer := strings.Join(hp, "  ")
+
+	return lipgloss.JoinVertical(lipgloss.Left, header, rule, body, inputBox, footer)
 }
 
-func (m *model) renderTaskList(width, height int) string {
+func (m *model) renderSide(l layout) string {
+	innerW := max(l.sideW-4, 1)
+
+	// Tasks.
 	var lines []string
-
 	if len(m.tasks) == 0 {
-		empty := lipgloss.NewStyle().
-			Foreground(lipgloss.Color("241")).
-			Italic(true).
-			Render("No active tasks")
-		lines = append(lines, "", empty)
+		lines = append(lines, "", dimStyle.Render("no active tasks"), faintStyle.Render("delegate work to see"), faintStyle.Render("sub-agents appear here"))
 	} else {
-		for i, task := range m.tasks {
-			cursor := "  "
-			if i == m.selectedTask {
-				cursor = taskCursorStyle.Render("\u25b6 ")
+		for i, t := range m.tasks {
+			dot := lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen)).Render(spinnerFrames[(m.frame+i*3)%len(spinnerFrames)])
+			name := wrapOneLine(t.agent, innerW-4)
+			id := faintStyle.Render(t.id[:min(6, len(t.id))])
+			row := dot + " " + lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Render(name)
+			if i == m.selectedTask && m.focus == focusTasks {
+				row = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent2)).Render("▸ ") + row
+			} else {
+				row = "  " + row
 			}
-
-			agent := taskAgentStyle.Render(task.agent)
-			line := cursor + taskRunningStyle.Render("\u25cf ") + agent
-			if i == m.selectedTask {
-				line = taskSelectedStyle.Render(line)
-			}
-			lines = append(lines, line)
+			lines = append(lines, row, "    "+id)
 		}
 	}
 
-	// Pad to fill available height.
-	for len(lines) < height {
+	// Stats block pinned to the bottom of the panel.
+	stat := func(k string, v any) string {
+		return dimStyle.Render(fmt.Sprintf("%-8s", k)) + textStyle.Render(fmt.Sprint(v))
+	}
+	stats := []string{
+		faintStyle.Render(strings.Repeat("─", innerW)),
+		stat("turns", m.turns),
+		stat("tools", m.toolCalls),
+		stat("msgs", len(m.messages)),
+	}
+	avail := l.bodyH - 2 - 1 // inside borders, minus title row
+	pad := avail - len(lines) - len(stats)
+	for ; pad > 0; pad-- {
 		lines = append(lines, "")
 	}
+	lines = append(lines, stats...)
 
-	return strings.Join(lines, "\n")
+	return m.panel("TASKS", strings.Join(lines, "\n"), l.sideW, l.bodyH, m.focus == focusTasks, colPink)
 }
 
 // --- Commands ---
 
-func (m *model) sendMessageCmd(text string) tea.Cmd {
-	return func() tea.Msg {
-		m.streaming = true
-		events, tid := m.system.HandleMessage(text, m.threadID)
-		m.threadID = tid
+// sendMessage starts a turn and relays its events to the program. The thread
+// ID is known immediately, so it is set here rather than from a goroutine.
+func (m *model) sendMessage(text string) {
+	ctx, cancel := context.WithCancel(context.Background())
+	events, tid := m.system.HandleMessageWithContext(ctx, text, m.threadID)
+	m.threadID = tid
+	m.cancel = cancel
 
-		go func() {
-			m.program.Send(threadUpdateMsg{})
-		}()
-
-		go func() {
-			for event := range events {
-				m.program.Send(streamMsg{event: event})
-			}
-			m.program.Send(threadUpdateMsg{})
-		}()
-
-		return nil
-	}
+	go func() {
+		for event := range events {
+			m.program.Send(streamMsg{event: event})
+		}
+	}()
 }
 
-type streamMsg struct {
-	event  simplgent.StreamEvent
-	isDone bool
+// endTurn releases the turn's context once it has finished.
+func (m *model) endTurn() {
+	m.streaming = false
+	if m.cancel != nil {
+		m.cancel()
+		m.cancel = nil
+	}
 }
 
 // --- Main ---
 
 func main() {
+	resume := flag.String("resume", "", "resume the thread with this ID (or unique ID prefix)")
+	cont := flag.Bool("continue", false, "continue the most recently updated thread")
+	flag.Parse()
+
 	m := initialModel()
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	if *resume != "" || *cont {
+		id, err := resolveThread(m.system, *resume)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := m.loadThread(id); err != nil {
+			log.Fatal(err)
+		}
+	}
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithMouseCellMotion())
 	m.program = p
 
 	if _, err := p.Run(); err != nil {

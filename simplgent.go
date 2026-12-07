@@ -3,6 +3,7 @@ package simplgent
 import (
 	"io"
 	"simplgent/internal/core"
+	"simplgent/internal/store"
 )
 
 // System is the core agent system.
@@ -31,6 +32,15 @@ const (
 
 // Notification is sent when a background thread changes state.
 type Notification = core.Notification
+
+// ThreadInfo summarizes a stored root thread.
+type ThreadInfo = store.ThreadInfo
+
+// StoredMessage is one persisted message of a thread's history.
+type StoredMessage = store.StoredMessage
+
+// CompactionPrefix starts the summary message left by history compaction.
+const CompactionPrefix = store.CompactionPrefix
 
 // Server is the HTTP server for the agent system.
 type Server = core.Server

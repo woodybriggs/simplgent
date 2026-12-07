@@ -104,6 +104,16 @@ func (sb *Sandbox) Execute(scriptPath string, args map[string]any) (string, erro
 	return sb.output.String(), nil
 }
 
+// ExecuteString runs a Lua code string (no file path). Used for config files
+// and other inline scripts.
+func (sb *Sandbox) ExecuteString(code string) (string, error) {
+	sb.output.Reset()
+	if err := lua.DoString(sb.L, code); err != nil {
+		return "", fmt.Errorf("lua error: %w", err)
+	}
+	return sb.output.String(), nil
+}
+
 // Close releases the Lua VM.
 func (sb *Sandbox) Close() {
 	// go-lua has no public Close; GC handles cleanup.

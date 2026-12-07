@@ -2,6 +2,7 @@ local io = require('io')
 local math = require('math')
 local table = require('table')
 local string = require('string')
+local pathcheck = require('lib.pathcheck')
 
 if not args.path or args.path == "" then
     result("Error: path is required")
@@ -10,6 +11,12 @@ end
 
 if not args.diff_content or args.diff_content == "" then
     result("Error: diff_content is required")
+    return
+end
+
+local p, perr = pathcheck.check(args.path)
+if not p then
+    result("Error: " .. perr)
     return
 end
 
@@ -237,4 +244,4 @@ local function execute(file_path, diff_content)
     return "Successfully edited file '" .. file_path .. "'"
 end
 
-result(execute(args.path, args.diff_content))
+result(execute(p, args.diff_content))

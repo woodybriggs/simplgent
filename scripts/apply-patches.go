@@ -28,7 +28,7 @@ func main() {
 
 	paths := []string{}
 
-	patchesDir := filepath.Join(workspaceDir(), "patches")
+	patchesDir := filepath.Join(workspaceDir(), "_patches") // leading _ keeps go build ./... from compiling it
 	vendorDir := filepath.Join(workspaceDir(), "vendor")
 
 	filepath.WalkDir(patchesDir, func(path string, entry fs.DirEntry, err error) error {

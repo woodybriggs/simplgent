@@ -31,7 +31,7 @@ or `await_task` to block until the result is ready.
 
 ```
 {"agent": "coder", "task": "Run the full test suite and report failures"}
-{"agent": "researcher", "task": "Analyze the performance of all API endpoints"}
+{"agent": "reasoner", "task": "Analyze the performance of all API endpoints"}
 ```
 
 ### Notes

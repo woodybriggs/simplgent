@@ -29,8 +29,8 @@ specialist should take over. The target agent should swap back when done.
 
 ### When NOT to use
 
-- If you just need a quick sub-task done, use `sub_agent` instead
-- `sub_agent` runs a one-shot task and returns a result to you
+- If you just need a quick sub-task done, use `do_task` instead
+- `do_task` runs a one-shot task and returns a result to you
 - `swap_agent` fully replaces you — the other agent owns the conversation
 
 ### Examples
@@ -43,11 +43,11 @@ specialist should take over. The target agent should swap back when done.
 {"agent": "coder", "context": "Implement a REST API endpoint for user registration using Go and Gin. Swap back to me when the implementation is complete."}
 
 # Swap back to the previous agent
-{"agent": "primary", "context": "Here is the analysis: ... [include your results] ..."}
+{"agent": "first", "context": "Here is the analysis: ... [include your results] ..."}
 ```
 
 ### Notes
 
 - The new agent sees the entire conversation history up to the swap
 - Maximum 5 swaps per turn to prevent infinite loops
-- Both `sub_agent` and `swap_agent` are always available regardless of your `tools:` config
+- Both `do_task` and `swap_agent` are always available regardless of your `tools:` config

@@ -24,7 +24,7 @@ policy:
 Read the contents of a file from disk.
 
 ### Examples
-- Read entire file: `{"path": "/etc/hosts"}`
+- Read entire file: `{"path": "agents/first.md"}`
 - Read from line 10: `{"path": "main.go", "offset": 10}`
 - Read 50 lines: `{"path": "main.go", "limit": 50}`
 

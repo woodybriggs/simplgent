@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"simplgent/internal/llm"
@@ -175,6 +177,8 @@ func (s *Store) Load(threadID string) ([]StoredMessage, error) {
 
 	var msgs []StoredMessage
 	scanner := bufio.NewScanner(f)
+	// Lines hold whole tool results; the 64 KiB default would fail on big ones.
+	scanner.Buffer(make([]byte, 0, 64*1024), 64*1024*1024)
 	for scanner.Scan() {
 		var msg StoredMessage
 		if err := json.Unmarshal(scanner.Bytes(), &msg); err != nil {
@@ -189,6 +193,64 @@ func (s *Store) ThreadExists(threadID string) bool {
 	path := filepath.Join(s.dir, threadID+".jsonl")
 	_, err := os.Stat(path)
 	return err == nil
+}
+
+// ThreadInfo summarizes a stored root thread.
+type ThreadInfo struct {
+	ID       string
+	Title    string // first user message, single line
+	Messages int
+	Updated  time.Time
+}
+
+// CompactionPrefix starts the synthetic user message that replaces history
+// after compaction.
+const CompactionPrefix = "[Conversation Summary"
+
+// ListThreads returns the stored root threads (not child task threads),
+// most recently updated first.
+func (s *Store) ListThreads() ([]ThreadInfo, error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []ThreadInfo
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		id := strings.TrimSuffix(name, ".jsonl")
+		if strings.Contains(id, ".") {
+			continue // child thread: <parent>.<child>
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		msgs, err := s.Load(id)
+		if err != nil || len(msgs) == 0 {
+			continue
+		}
+		info := ThreadInfo{ID: id, Messages: len(msgs), Updated: fi.ModTime()}
+		for _, m := range msgs {
+			if m.Role != "user" || len(m.Content) == 0 {
+				continue
+			}
+			t := m.Content[0].Text
+			if strings.HasPrefix(t, CompactionPrefix) {
+				if info.Title == "" {
+					info.Title = "(compacted conversation)"
+				}
+				continue
+			}
+			info.Title = strings.Join(strings.Fields(t), " ")
+			break
+		}
+		out = append(out, info)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
+	return out, nil
 }
 
 // ReplaceMessages overwrites the entire message history for a thread.

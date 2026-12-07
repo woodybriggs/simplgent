@@ -1,6 +1,6 @@
 ---
 name: first
-model: any 
+model: mimo-v2.6-flash
 tools:
   - reload
   - do_task

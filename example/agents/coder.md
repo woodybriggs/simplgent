@@ -1,10 +1,11 @@
 ---
 name: coder
-model: any
+model: mimo-v2.6-flash
 tools:
   - bash
   - file_read
   - file_edit
+  - file_write
 ---
 
 ## Purpose

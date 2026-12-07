@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"simplgent/internal/tools"
 )
@@ -18,6 +19,11 @@ import (
 type Client struct {
 	socketPath string
 	client     *http.Client
+	// contextWindowCache stores per-model context window sizes fetched from
+	// simpllm's /v1/models endpoint. Key is the model name. Guarded by
+	// contextWindowMu since child threads call the client concurrently.
+	contextWindowMu    sync.Mutex
+	contextWindowCache map[string]int
 }
 
 type Message struct {
@@ -109,10 +115,51 @@ func NewClient(socketPath string) *Client {
 				},
 			},
 		},
+		contextWindowCache: make(map[string]int),
 	}
 }
 
-func (c *Client) ChatStream(model string, messages []Message, toolDefs []tools.ToolDefinition, threadID string) (<-chan StreamChunk, error) {
+// GetModelContextWindow fetches the context window for a model from
+// simpllm's /v1/models/{model} endpoint. Results are cached per model name.
+// Returns 0 if the model is unknown or the endpoint is unreachable.
+func (c *Client) GetModelContextWindow(model string) int {
+	c.contextWindowMu.Lock()
+	cw, ok := c.contextWindowCache[model]
+	c.contextWindowMu.Unlock()
+	if ok {
+		return cw
+	}
+
+	httpReq, err := http.NewRequest("GET", "http://localhost/v1/models/"+model, nil)
+	if err != nil {
+		return 0
+	}
+	resp, err := c.client.Do(httpReq)
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return 0
+	}
+
+	var detail struct {
+		ContextWindow int `json:"context_window"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
+		return 0
+	}
+
+	c.contextWindowMu.Lock()
+	c.contextWindowCache[model] = detail.ContextWindow
+	c.contextWindowMu.Unlock()
+	return detail.ContextWindow
+}
+
+// ChatStream streams a chat completion. Canceling ctx aborts the request and
+// closes the returned channel.
+func (c *Client) ChatStream(ctx context.Context, model string, messages []Message, toolDefs []tools.ToolDefinition, threadID string) (<-chan StreamChunk, error) {
 	req := chatRequest{
 		Model:         model,
 		Messages:      messages,
@@ -126,7 +173,7 @@ func (c *Client) ChatStream(model string, messages []Message, toolDefs []tools.T
 		return nil, err
 	}
 
-	httpReq, err := http.NewRequest("POST", "http://localhost/v1/chat/completions", bytes.NewReader(body))
+	httpReq, err := http.NewRequestWithContext(ctx, "POST", "http://localhost/v1/chat/completions", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -143,7 +190,7 @@ func (c *Client) ChatStream(model string, messages []Message, toolDefs []tools.T
 	if resp.StatusCode != http.StatusOK {
 		respBody, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		return nil, fmt.Errorf("LLM returned status %d: %s\nRequest body: %s", resp.StatusCode, string(respBody), string(body))
+		return nil, fmt.Errorf("LLM returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
 	}
 
 	ch := make(chan StreamChunk)
@@ -168,7 +215,11 @@ func (c *Client) ChatStream(model string, messages []Message, toolDefs []tools.T
 			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 				continue
 			}
-			ch <- chunk
+			select {
+			case ch <- chunk:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 

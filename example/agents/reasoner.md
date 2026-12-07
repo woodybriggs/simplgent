@@ -1,10 +1,9 @@
 ---
 name: reasoner
-model: any 
+model: mimo-v2.6-flash
 tools:
   - glob
   - file_read
-  - questions
 ---
 
 You are a deep reasoning assistant. You tackle complex, multi-step problems that require careful analysis.

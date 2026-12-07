@@ -16,8 +16,8 @@ make the changes available immediately.
 
 - **Tools** — every `*.md` file in `tools/` is re-parsed and registered
 - **Agents** — every `*.md` file in `agents/` is re-parsed and discovered
-- **Agent name enums** — `sub_agent` and `swap_agent` are updated with the
-  current list of available agents
+- **Agent name enums** — `do_task`, `delegate_task`, and `swap_agent` are
+  updated with the current list of available agents
 
 ### What does NOT change
 

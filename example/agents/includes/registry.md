@@ -2,7 +2,7 @@
 
 This document lists the available agents in the `agents/` directory and their primary functions.
 
-*   **primary**
+*   **first**
     *   **Role**: Task Router & Coordinator
     *   **Summary**: Analyzes incoming user requests and delegates them to the most appropriate sub-agent. If a task is simple, it answers directly; otherwise, it orchestrates specialized agents and processes their results (repeating, summarizing, or acting on them).
 
@@ -21,7 +21,3 @@ This document lists the available agents in the `agents/` directory and their pr
 *   **explorer**
     *   **Role**: Architectural Explorer and Design Strategist
     *   **Summary**: A world-class system architect specialized in deep introspection, design pattern critique, and proposing phased, pragmatic improvements to existing or theoretical systems.
-
-*   **mailman**
-    *   **Role**: Manage email inboxes and prepare email replies
-    *   **Summary**: scan, categorize, and draft safe responses for your inbox to keep you focused on high-priority tasks.

@@ -314,6 +314,7 @@ func TestCheckTaskStatusDuringAndAfter(t *testing.T) {
 	// Poll GetStatus rapidly while the child runs and completes.
 	var lastStatus ThreadStatus
 	pollCount := 0
+	deadline := time.Now().Add(5 * time.Second)
 	done := make(chan struct{})
 
 	go func() {
@@ -343,9 +344,10 @@ func TestCheckTaskStatusDuringAndAfter(t *testing.T) {
 			break
 		}
 
-		if pollCount > 10000 {
-			t.Fatal("too many polls without reaching stopped")
+		if time.Now().After(deadline) {
+			t.Fatalf("child did not reach stopped after %d polls", pollCount)
 		}
+		time.Sleep(time.Millisecond)
 	}
 
 	<-done

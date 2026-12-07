@@ -17,7 +17,7 @@ func TestLuaFileReadTool(t *testing.T) {
 	}
 
 	reg := tools.NewRegistry()
-	if err := reg.LoadFromMarkdown("../../tools/file_read.md"); err != nil {
+	if err := reg.LoadFromMarkdown("../../example/tools/file_read.md"); err != nil {
 		t.Fatalf("LoadFromMarkdown: %v", err)
 	}
 
@@ -31,8 +31,9 @@ func TestLuaFileReadTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute full: %v", err)
 	}
-	if out != content {
-		t.Fatalf("full read:\ngot:  %q\nwant: %q", out, content)
+	expected := "   1 | line one\n   2 | line two\n   3 | line three\n   4 | line four\n   5 | line five"
+	if out != expected {
+		t.Fatalf("full read:\ngot:  %q\nwant: %q", out, expected)
 	}
 
 	// Test 2: Read with offset=2.
@@ -40,7 +41,7 @@ func TestLuaFileReadTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute offset: %v", err)
 	}
-	expected := "line two\nline three\nline four\nline five"
+	expected = "   2 | line two\n   3 | line three\n   4 | line four\n   5 | line five"
 	if out != expected {
 		t.Fatalf("offset read:\ngot:  %q\nwant: %q", out, expected)
 	}
@@ -50,7 +51,7 @@ func TestLuaFileReadTool(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute limit: %v", err)
 	}
-	expected = "line one\nline two\nline three"
+	expected = "   1 | line one\n   2 | line two\n   3 | line three"
 	if out != expected {
 		t.Fatalf("limit read:\ngot:  %q\nwant: %q", out, expected)
 	}

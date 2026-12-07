@@ -1,20 +1,11 @@
 ---
 name: function_caller
-model: any 
+model: mimo-v2.6-flash
 tools:
   - bash
   - file_read
   - file_write
   - file_edit
-  - git_add
-  - git_commit
-  - git_checkout
-  - git_rebase
-  - git_merge
-  - git_reset
-  - git_status
-  - git_log
-  - git_diff
 ---
 
 You are a fast, precise function caller. You execute tasks efficiently using your available tools.
