@@ -80,9 +80,12 @@ User message
   calls, they execute one after another. Each result is appended to the message
   history before the next LLM call.
 
-- **Context is managed by the agent.** When token usage approaches the context
-  window limit, the framework injects a transient hint suggesting the agent call
-  `compact_history`. The agent decides when and how to compact.
+- **Context is managed by the agent.** When token usage exceeds 20% of the
+  context window, the framework injects a transient hint suggesting the agent
+  call `compact_history`; the agent decides when and how to compact. If usage
+  reaches 90% of the window anyway, the framework compacts the thread
+  automatically before building the next prompt, so the turn cannot fail at
+  the window limit.
 
 - **Agent swaps are bounded.** The root agent can switch to a different agent
   mid-conversation using `swap_agent`. The framework enforces a maximum of 5
@@ -487,7 +490,10 @@ summarizes the older portion, and replaces the stored history.
 - Rebuilds the in-memory message array
 
 The framework injects a transient hint when token usage exceeds 20% of the
-context window, suggesting the agent call this tool.
+context window, suggesting the agent call this tool. If usage reaches 90% of
+the window and the hint was ignored, the framework compacts automatically
+before building the next prompt; if that compaction fails, the hint path
+still applies and the turn continues (a failed compaction never fails a turn).
 
 ### `swap_agent`
 

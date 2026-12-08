@@ -21,11 +21,14 @@ import (
 const logPrefix = "[simplgent]"
 const maxSwaps = 5
 
-// Context window threshold: when token estimate exceeds this fraction of the
-// default window, a compaction hint is injected into the LLM context.
+// Context window thresholds: above compactThresholdPct a hint is injected
+// telling the agent to compact; above hardCompactPct the thread is compacted
+// automatically before the next prompt, because ignoring the hint at that
+// point would fail the turn at the window limit.
 const (
 	defaultContextWindow = 128000
 	compactThresholdPct  = 0.20
+	hardCompactPct       = 0.90
 )
 
 // ThreadMessage is a unit of communication between parent and child threads.
@@ -877,6 +880,30 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			}
 		}
 
+		// Context window for this model: fetched from simpllm, falling back
+		// to the default window when the endpoint is unreachable.
+		ctxWindow := s.llm.GetModelContextWindow(agent.Model)
+		if ctxWindow == 0 {
+			ctxWindow = defaultContextWindow
+		}
+
+		// Hard fallback: the model ignored the compaction hint and the window
+		// is nearly full. Compact before the prompt is built so this turn
+		// still fits. compactThread loads from the store, so in-memory-only
+		// messages appended earlier (e.g. notifications) are dropped —
+		// acceptable. On failure fall through to the hint path below: a
+		// failed compaction must never fail the turn.
+		compacted := false
+		if promptTokens > int(float64(ctxWindow)*hardCompactPct) {
+			if _, newMsgs, cerr := s.compactThread(threadID, currentAgentName, agent.Model, 10, "context window nearly full"); cerr == nil {
+				s.logMsg("[AGENT] hard compaction for thread %s: ~%d / %d tokens before compaction", shortID(threadID), promptTokens, ctxWindow)
+				messages = newMsgs
+				compacted = true
+			} else {
+				s.logMsg("[AGENT] hard compaction failed, falling back to hint: %v", cerr)
+			}
+		}
+
 		// Prepend system prompt for this agent.
 		allMessages := make([]llm.Message, 0, len(messages)+1)
 		allMessages = append(allMessages, llm.Message{Role: "system", Content: agent.Prompt})
@@ -884,13 +911,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 		// Context threshold hint: inject a transient note when token usage
 		// exceeds the soft threshold. Not persisted — the agent sees it this
-		// turn and can decide to compact. Uses the per-model context window
-		// fetched from simpllm, falling back to the config value.
-		ctxWindow := s.llm.GetModelContextWindow(agent.Model)
-		if ctxWindow == 0 {
-			ctxWindow = defaultContextWindow
-		}
-		if promptTokens > int(float64(ctxWindow)*s.compactionThreshold) {
+		// turn and can decide to compact. Skipped when hard compaction just
+		// ran: promptTokens still holds the pre-compaction count, so the hint
+		// would be stale. Uses the per-model context window.
+		if !compacted && promptTokens > int(float64(ctxWindow)*s.compactionThreshold) {
 			pct := promptTokens * 100 / ctxWindow
 			hint := fmt.Sprintf("[System] Context is at approximately %d%% (~%d / %d tokens). If you are at a natural checkpoint (task complete, about to start new work), consider calling compact_history to summarize older messages and free up context space.", pct, promptTokens, ctxWindow)
 			allMessages = append(allMessages, llm.Message{Role: "user", Content: hint})
