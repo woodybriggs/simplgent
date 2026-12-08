@@ -18,9 +18,12 @@ your-project/
 ├── tools/
 │   ├── bash.md           # shell execution tool
 │   ├── glob.md           # file discovery tool
-│   └── do_task.md        # spawn a child agent (builtin)
-└── scripts/
-    └── *.lua             # Lua tool implementations
+│   ├── do_task.md        # spawn a child agent (builtin)
+│   └── lua/              # Lua implementations (script: paths resolve here)
+│       ├── glob.lua      # tools/lua/glob.lua ← script: lua/glob.lua
+│       └── lib/
+│           └── pathcheck.lua
+└── simplgent.config.lua  # optional config (see Configuration)
 ```
 
 No YAML config files. No registration code. Drop a `.md` file in the right
@@ -154,7 +157,7 @@ alphabetically. Supports `**` for recursive matching.
 | `name` | yes | Unique tool identifier |
 | `description` | yes | One-line description sent to the LLM |
 | `args` | no | Named arguments with type, description, required, enum |
-| `script` | no | Path to Lua script (relative to project root) |
+| `script` | no | Path to the Lua script, relative to the tool's `.md` file (`lua/glob.lua` → `tools/lua/glob.lua`) |
 | `policy` | no | Lua module/function access policy |
 
 **The body is the `UsageGuide`.** It gets appended to the agent's system prompt
@@ -211,7 +214,8 @@ to the tool creation switch. This is the path for built-in tools like `bash`
 
 ### 2. Lua-backed tool (recommended)
 
-Create the markdown definition and a Lua script:
+Create the markdown definition in `tools/` and the Lua script in `tools/lua/`
+(the `script:` path resolves relative to the `.md` file's directory):
 
 **`tools/my_tool.md`:**
 
@@ -227,7 +231,7 @@ args:
     type: string
     enum: ["json", "csv", "text"]
     description: Output format
-script: scripts/my_tool.lua
+script: lua/my_tool.lua
 policy:
   modules:
     string: auto
@@ -244,7 +248,7 @@ Call this tool when you need to restructure data. The `format` parameter
 controls the output encoding.
 ```
 
-**`scripts/my_tool.lua`:**
+**`tools/lua/my_tool.lua`:**
 
 ```lua
 local input = args.input
@@ -268,7 +272,7 @@ The Lua script has access to:
 ### 3. Verify
 
 ```bash
-go test ./internal/tools/ -run TestLoadMyTool -v
+go test ./internal/tools/ -run 'TestLua.*Tool' -v
 go build ./...
 ```
 
@@ -288,7 +292,7 @@ state between calls or access the host filesystem directly (unless policy-gated)
 | `exec(cmd)` | Run shell command, returns stdout |
 | `print(...)` | Capture output (not real stdout) |
 | `os.time()` | Current timestamp (restricted — no `os.execute`) |
-| `runtime` | Table with `date`, `time`, `language`, `region`, `platform`, `cwd` |
+| `runtime` | Table with `date`, `time`, `language`, `region`, `platform`, `working_directory` |
 | `string`, `math`, `table` | Standard Lua libraries (if policy allows) |
 
 ### Module policy
@@ -310,10 +314,11 @@ Policies: `auto`, `prompt`, `deny`.
 
 ### Custom Lua modules
 
-Lua scripts can require other `.lua` files relative to the script directory:
+Lua scripts can require other `.lua` files relative to the script's own
+directory (so a tool at `tools/lua/my_tool.lua` loads `tools/lua/lib/*.lua`):
 
 ```
-scripts/
+tools/lua/
 ├── my_tool.lua
 └── lib/
     └── utils.lua     ← require("lib.utils") from my_tool.lua
@@ -400,7 +405,7 @@ local t = os.time()
 local date = os.date("*t", t)
 
 print("Current date/time: " .. os.date("%Y-%m-%d %H:%M:%S", t))
-print("Working directory: " .. runtime.cwd)
+print("Working directory: " .. runtime.working_directory)
 print("Platform: " .. runtime.platform)
 ```
 
@@ -554,17 +559,35 @@ the thread ID for session tracking.
 | Directory | Purpose |
 |-----------|---------|
 | `agents/*.md` | Agent definitions (system prompts + tool lists) |
-| `tools/*.md` | Tool definitions (schema + documentation + scripts) |
-| `scripts/*.lua` | Lua tool implementations |
-| `data/threads/*.jsonl` | Conversation history (auto-created) |
-| `logs/*.log` | Debug logs (auto-created) |
+| `tools/*.md` | Tool definitions (schema + documentation) |
+| `tools/lua/*.lua` | Lua tool implementations (`script:` paths resolve relative to the `.md`) |
+| `threads/*.jsonl` | Conversation history (auto-created; git-ignored) |
+| `logs/` | Local debug logs (git-ignored; not created by the binaries) |
 
 ### Thread persistence
 
-Each conversation is stored as a JSONL file in `data/threads/`. Messages include
+Each conversation is stored as a JSONL file in `threads/` (the store directory
+passed by every binary: `simplgent-tui`, `cli`, and `serve` all default to it).
+Messages include
 role, content parts (text, tool calls, tool results), agent name, child thread
 ID, and timestamp. The store supports append, load, and full replacement (for
 compaction).
+
+### simplgent.config.lua
+
+Optional Lua file at the project root. Missing keys keep their defaults:
+
+```lua
+return {
+    compaction_threshold = 0.2,
+    default_agent = "first"
+}
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `compaction_threshold` | `0.2` | Fraction of the context window (0 < value ≤ 1) above which the compaction hint is injected. The 90% hard fallback is fixed in code. |
+| `default_agent` | `"first"` | Agent used for new threads (`agents/<name>.md`). |
 
 ### Token tracking
 
@@ -624,6 +647,14 @@ go test ./internal/luasbox/ -v -run TestThreadMeta
 
 # Full build
 go build -mod=vendor $(go list -mod=vendor ./... | grep -v patches)
+```
+
+Or through the Makefile (every target runs with `-mod=vendor`):
+
+```bash
+make build   # binaries into bin/
+make test    # go test -mod=vendor -race -count=1 ./internal/...
+make vet     # go vet -mod=vendor ./cmd/... ./internal/...
 ```
 
 Lua sandbox tests verify metadata injection, module policy, and script execution
