@@ -1,0 +1,6 @@
+print("Today's date is: "..runtime.date)
+print("The time is: "..runtime.time)
+print("Preferred language is: "..runtime.language)
+print("Current location is: "..runtime.region)
+print("System information: "..runtime.platform)
+print("The current working directory is: "..runtime.working_directory)
