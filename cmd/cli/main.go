@@ -6,8 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"simplgent"
 	"os"
+	"simplgent"
 	"strings"
 )
 
@@ -19,6 +19,10 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to initialize system: %v", err)
 	}
+
+	// Prompt-policy tool calls wait for our stdin answer instead of being
+	// denied outright (see the approval_request case below).
+	system.EnableApprovals()
 
 	scanner := bufio.NewScanner(os.Stdin)
 	var threadID string
@@ -68,6 +72,25 @@ func main() {
 					result = result[:500] + "..."
 				}
 				fmt.Printf("[result: %s]\n", result)
+			case "approval_request":
+				if event.Approval == nil {
+					continue
+				}
+				a := event.Approval
+				fmt.Printf("\n[approval] tool=%s risk=%s scope=%s\n", a.Tool, a.Risk, a.Scope)
+				fmt.Printf("  arguments: %s\n", strings.ReplaceAll(a.Arguments, "\r", ""))
+				fmt.Print("allow? [y=allow, s=allow for session, anything else=deny]: ")
+				// Reuse the input scanner: one line, y / s / anything else.
+				var d simplgent.ApprovalDecision = simplgent.Deny
+				if scanner.Scan() {
+					switch strings.ToLower(strings.TrimSpace(scanner.Text())) {
+					case "y":
+						d = simplgent.Allow
+					case "s":
+						d = simplgent.AllowSession
+					}
+				}
+				system.ResolveApproval(a.ID, d)
 			case "error":
 				fmt.Printf("\nerror: %s\n", event.Error)
 			case "done":

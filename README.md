@@ -505,6 +505,36 @@ loop iteration.
 
 ---
 
+## Approvals
+
+Tools whose policy gates a call as `prompt` (moderate/dangerous bash commands,
+`io` module access, …) pause the turn and ask the user before running. Every
+frontend supports answering them:
+
+- **TUI** — the approval box replaces the input: `y` allow once, `a` allow for
+  the session, `n` deny.
+- **CLI** (`cmd/cli`) — the `approval_request` event prints the tool name, risk,
+  scope, and arguments, then prompts on stdin: `y` allow, `s` allow for the
+  session, anything else (including an empty line) denies.
+- **HTTP server** (`cmd/serve`) — the SSE `/chat` stream emits
+  `approval_request` events, and pending requests (including ones from
+  background tasks, whose events nobody streams) can be listed and answered:
+
+  ```bash
+  curl localhost:8080/approvals                          # list pending requests
+  curl -X POST localhost:8080/approvals/<id> \
+       -d '{"decision":"allow"}'                         # or "deny" / "allow_session"
+  ```
+
+  Unknown or already-resolved ids return 404; a bad `decision` returns 400.
+
+Approvals are enabled in the TUI, the CLI, and the HTTP server (`NewServer`
+turns them on). Code that builds a `System` directly without calling
+`EnableApprovals` gets prompt-policy calls denied immediately, so nothing
+hangs.
+
+---
+
 ## Configuration
 
 ### LLM connection
