@@ -17,9 +17,9 @@ import (
 // ContentPart is a single piece of content in a message.
 // Each part has a type and a string payload.
 type ContentPart struct {
-	Type string `json:"type"`              // "text", "tool_call", "tool_result"
-	ID   string `json:"id,omitempty"`      // tool call ID (for tool_call and tool_result)
-	Text string `json:"text"`              // the content
+	Type string `json:"type"`         // "text", "tool_call", "tool_result"
+	ID   string `json:"id,omitempty"` // tool call ID (for tool_call and tool_result)
+	Text string `json:"text"`         // the content
 }
 
 type StoredMessage struct {
@@ -28,6 +28,9 @@ type StoredMessage struct {
 	Agent       string        `json:"agent,omitempty"`
 	ChildThread string        `json:"child_thread,omitempty"`
 	Timestamp   int64         `json:"timestamp"`
+	// Usage is the LLM-reported token usage for this message when the
+	// caller had it at append time; nil on messages stored without it.
+	Usage *llm.Usage `json:"usage,omitempty"`
 }
 
 // --- Conversion: llm types → content parts ---
@@ -201,11 +204,35 @@ type ThreadInfo struct {
 	Title    string // first user message, single line
 	Messages int
 	Updated  time.Time
+	Tokens   int // reported usage where available, else per-message estimate
 }
 
 // CompactionPrefix starts the synthetic user message that replaces history
 // after compaction.
 const CompactionPrefix = "[Conversation Summary"
+
+// extractTitle derives a thread title from its stored messages: the first
+// non-summary user message, collapsed to a single line. A thread whose
+// messages are all compaction summaries so far is titled
+// "(compacted conversation)".
+func extractTitle(msgs []StoredMessage) string {
+	title := ""
+	for _, m := range msgs {
+		if m.Role != "user" || len(m.Content) == 0 {
+			continue
+		}
+		t := m.Content[0].Text
+		if strings.HasPrefix(t, CompactionPrefix) {
+			if title == "" {
+				title = "(compacted conversation)"
+			}
+			continue
+		}
+		title = strings.Join(strings.Fields(t), " ")
+		break
+	}
+	return title
+}
 
 // ListThreads returns the stored root threads (not child task threads),
 // most recently updated first.
@@ -232,20 +259,12 @@ func (s *Store) ListThreads() ([]ThreadInfo, error) {
 		if err != nil || len(msgs) == 0 {
 			continue
 		}
-		info := ThreadInfo{ID: id, Messages: len(msgs), Updated: fi.ModTime()}
-		for _, m := range msgs {
-			if m.Role != "user" || len(m.Content) == 0 {
-				continue
-			}
-			t := m.Content[0].Text
-			if strings.HasPrefix(t, CompactionPrefix) {
-				if info.Title == "" {
-					info.Title = "(compacted conversation)"
-				}
-				continue
-			}
-			info.Title = strings.Join(strings.Fields(t), " ")
-			break
+		info := ThreadInfo{
+			ID:       id,
+			Title:    extractTitle(msgs),
+			Messages: len(msgs),
+			Updated:  fi.ModTime(),
+			Tokens:   ComputeTokens(msgs),
 		}
 		out = append(out, info)
 	}
@@ -290,6 +309,22 @@ func EstimateTokens(messages []StoredMessage) int {
 		}
 	}
 	return total / 4
+}
+
+// ComputeTokens returns the token count for the message history. Messages
+// that carry LLM-reported usage contribute PromptTokens+CompletionTokens;
+// messages without usage fall back to the per-message EstimateTokens
+// heuristic so histories stored before usage tracking still count.
+func ComputeTokens(messages []StoredMessage) int {
+	total := 0
+	for i := range messages {
+		if messages[i].Usage != nil {
+			total += messages[i].Usage.PromptTokens + messages[i].Usage.CompletionTokens
+			continue
+		}
+		total += EstimateTokens(messages[i : i+1])
+	}
+	return total
 }
 
 // EstimateTokensFromLLM returns an approximate token count for LLM messages.

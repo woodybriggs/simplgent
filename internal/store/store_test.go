@@ -109,3 +109,74 @@ func TestReplaceMessagesEmpty(t *testing.T) {
 		t.Fatalf("empty replace: got %d messages, want 0", len(msgs))
 	}
 }
+
+func TestExtractTitle(t *testing.T) {
+	msgs := []StoredMessage{
+		{Role: "assistant", Content: []ContentPart{{Type: "text", Text: "hi"}}},
+		{Role: "user", Content: []ContentPart{{Type: "text", Text: "  hello    world  "}}},
+		{Role: "user", Content: []ContentPart{{Type: "text", Text: "second message"}}},
+	}
+	// First non-summary user message wins; whitespace collapses to one line.
+	if got := extractTitle(msgs); got != "hello world" {
+		t.Fatalf("extractTitle: got %q, want %q", got, "hello world")
+	}
+}
+
+func TestExtractTitleCompacted(t *testing.T) {
+	msgs := []StoredMessage{
+		{Role: "user", Content: []ContentPart{{Type: "text", Text: CompactionPrefix + " — older messages were compacted]\nsummary text"}}},
+	}
+	if got := extractTitle(msgs); got != "(compacted conversation)" {
+		t.Fatalf("extractTitle (summary only): got %q, want %q", got, "(compacted conversation)")
+	}
+}
+
+func TestExtractTitleNoUserMessage(t *testing.T) {
+	msgs := []StoredMessage{
+		{Role: "assistant", Content: []ContentPart{{Type: "text", Text: "answer"}}},
+		{Role: "tool", Content: []ContentPart{{Type: "tool_result", ID: "c1", Text: "ok"}}},
+	}
+	if got := extractTitle(msgs); got != "" {
+		t.Fatalf("extractTitle (no user msg): got %q, want empty", got)
+	}
+}
+
+func TestComputeTokens(t *testing.T) {
+	msgs := []StoredMessage{
+		// No usage: falls back to the per-message heuristic (11/4 = 2).
+		{Role: "user", Content: []ContentPart{{Type: "text", Text: "hello world"}}},
+		// Carries usage: reported tokens win over any content estimate.
+		{Role: "assistant", Usage: &llm.Usage{PromptTokens: 100, CompletionTokens: 50}},
+	}
+	if got := ComputeTokens(msgs); got != 152 {
+		t.Fatalf("ComputeTokens: got %d, want 152", got)
+	}
+}
+
+func TestComputeTokensEmpty(t *testing.T) {
+	if got := ComputeTokens(nil); got != 0 {
+		t.Fatalf("ComputeTokens(nil): got %d, want 0", got)
+	}
+}
+
+func TestListThreadsPopulatesTitleAndTokens(t *testing.T) {
+	s := tempStore(t)
+	id := s.NewThread()
+	if err := s.Append(id, StoredMessage{Role: "user", Content: PartsFromUser("hello world")}); err != nil {
+		t.Fatal(err)
+	}
+	infos, err := s.ListThreads()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infos) != 1 {
+		t.Fatalf("ListThreads: got %d threads, want 1", len(infos))
+	}
+	if infos[0].Title != "hello world" {
+		t.Fatalf("Title: got %q, want %q", infos[0].Title, "hello world")
+	}
+	// 11 chars / 4 = 2 estimated tokens.
+	if infos[0].Tokens != 2 {
+		t.Fatalf("Tokens: got %d, want 2", infos[0].Tokens)
+	}
+}
