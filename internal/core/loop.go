@@ -21,6 +21,11 @@ import (
 const logPrefix = "[simplgent]"
 const maxSwaps = 5
 
+// maxEmptyRetries bounds consecutive retries when the model returns a
+// completion with neither text nor tool calls — a dropped or degenerate
+// upstream response that must never be treated as a final answer.
+const maxEmptyRetries = 3
+
 // Context window thresholds: above compactThresholdPct a hint is injected
 // telling the agent to compact; above hardCompactPct the thread is compacted
 // automatically before the next prompt, because ignoring the hint at that
@@ -819,6 +824,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 	})
 
 	swapCount := 0
+	emptyRetries := 0
 	var promptTokens int // from the last LLM response usage
 
 	// canceled ends the turn because ctx was canceled (the user stopped it).
@@ -1015,6 +1021,21 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			promptTokens = lastUsage.PromptTokens
 			s.logMsg("[AGENT] usage: prompt=%d completion=%d total=%d", lastUsage.PromptTokens, lastUsage.CompletionTokens, lastUsage.TotalTokens)
 		}
+		// A completion with no text and no tool calls is never a legitimate
+		// answer (the upstream dropped the response). Retry it; after
+		// maxEmptyRetries, fail the turn loudly instead of returning "".
+		if len(toolCalls) == 0 && content.Len() == 0 {
+			emptyRetries++
+			if emptyRetries <= maxEmptyRetries {
+				s.logMsg("[AGENT] empty completion, retrying (%d/%d)", emptyRetries, maxEmptyRetries)
+				continue
+			}
+			s.logMsg("[AGENT] empty completion after %d retries", maxEmptyRetries)
+			emit(StreamEvent{Type: "error", Error: "the model returned an empty response after several retries; please try again"})
+			return "", fmt.Errorf("model returned an empty response after %d retries", maxEmptyRetries)
+		}
+		emptyRetries = 0
+
 		if len(toolCalls) == 0 {
 			s.logMsg("[AGENT] responding with text (%d chars)", content.Len())
 			s.store.Append(threadID, store.StoredMessage{
