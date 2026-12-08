@@ -21,11 +21,6 @@ import (
 const logPrefix = "[simplgent]"
 const maxSwaps = 5
 
-// maxEmptyRetries bounds consecutive retries when the model returns a
-// completion with neither text nor tool calls — a dropped or degenerate
-// upstream response that must never be treated as a final answer.
-const maxEmptyRetries = 3
-
 // Context window thresholds: above compactThresholdPct a hint is injected
 // telling the agent to compact; above hardCompactPct the thread is compacted
 // automatically before the next prompt, because ignoring the hint at that
@@ -824,8 +819,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 	})
 
 	swapCount := 0
-	emptyRetries := 0
-	forcedTurn := false // a follow-up turn was appended after an empty completion
+	emptyNudges := 0 // consecutive empty completions nudged so far in this turn
 	var promptTokens int // from the last LLM response usage
 
 	// canceled ends the turn because ctx was canceled (the user stopped it).
@@ -1022,36 +1016,24 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			promptTokens = lastUsage.PromptTokens
 			s.logMsg("[AGENT] usage: prompt=%d completion=%d total=%d", lastUsage.PromptTokens, lastUsage.CompletionTokens, lastUsage.TotalTokens)
 		}
-		// A completion with no text and no tool calls is never a legitimate
-		// answer (the upstream dropped the response). Force a follow-up turn
-		// on the first empty completion, then retry; after maxEmptyRetries,
-		// fail the turn loudly instead of returning "".
+		// An empty completion (no text, no tool calls) is never a final
+		// answer — the upstream dropped the response. Force a follow-up turn
+		// and keep looping until a non-empty response (final text or tool
+		// calls) arrives; there is no retry budget and no failure path.
 		if len(toolCalls) == 0 && content.Len() == 0 {
-			emptyRetries++
-			if emptyRetries <= maxEmptyRetries {
-				if !forcedTurn {
-					// Transient nudge (never stored): instead of re-sending
-					// the identical request, append a follow-up turn asking
-					// the model for an actual answer. Lives only in the
-					// in-memory message slice, same convention as the
-					// context-window hint above.
-					messages = append(messages, llm.Message{
-						Role:    "user",
-						Content: "[System] Your previous response was empty. Please provide your final answer now.",
-					})
-					forcedTurn = true
-					s.logMsg("[AGENT] empty completion, forcing follow-up turn (%d/%d)", emptyRetries, maxEmptyRetries)
-				} else {
-					s.logMsg("[AGENT] empty completion, retrying (%d/%d)", emptyRetries, maxEmptyRetries)
-				}
-				continue
-			}
-			s.logMsg("[AGENT] empty completion after %d retries", maxEmptyRetries)
-			emit(StreamEvent{Type: "error", Error: "the model returned an empty response after several retries; please try again"})
-			return "", fmt.Errorf("model returned an empty response after %d retries", maxEmptyRetries)
+			// Transient nudge (never stored): instead of re-sending the
+			// identical request, append a follow-up turn asking the model
+			// for an actual answer. Lives only in the in-memory message
+			// slice, same convention as the context-window hint above.
+			emptyNudges++
+			messages = append(messages, llm.Message{
+				Role:    "user",
+				Content: "[System] Your previous response was empty. Please provide your final answer now.",
+			})
+			s.logMsg("[AGENT] empty completion, forcing follow-up turn (%d)", emptyNudges)
+			continue
 		}
-		emptyRetries = 0
-		forcedTurn = false
+		emptyNudges = 0
 
 		if len(toolCalls) == 0 {
 			s.logMsg("[AGENT] responding with text (%d chars)", content.Len())
