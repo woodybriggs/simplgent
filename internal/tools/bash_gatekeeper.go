@@ -50,34 +50,38 @@ type BashGatekeeper struct {
 	Approve  ApprovalFunc // called when action is "prompt"
 }
 
-func (g *BashGatekeeper) ApproveToolCall(toolName string, args map[string]any) bool {
+// CheckToolCall classifies the command and maps its risk through the policy.
+// Calls are grouped by risk level for session-wide approvals.
+func (g *BashGatekeeper) CheckToolCall(toolName string, args map[string]any) Verdict {
 	if toolName != "bash" {
-		return true // only gates bash
+		return Verdict{Action: ActionAuto} // only gates bash
 	}
-
 	command, _ := args["command"].(string)
 	if command == "" {
-		return true // no command, let the tool handle the error
+		return Verdict{Action: ActionAuto} // no command, let the tool handle the error
 	}
-
 	risk := ClassifyCommand(command)
-	policy := g.Policy
-	if policy == nil {
-		policy = DefaultBashPolicy()
-	}
-
-	action := policy.actionFor(risk)
-
+	action := g.Policy.actionFor(risk)
 	switch action {
-	case "auto":
+	case ActionAuto, ActionPrompt, ActionDeny:
+	default:
+		action = ActionDeny // unknown policy values fail closed
+	}
+	return Verdict{Action: action, Risk: risk.String(), Scope: risk.String()}
+}
+
+// ApproveToolCall resolves the verdict, using Approve for prompts (denying
+// when it is nil).
+func (g *BashGatekeeper) ApproveToolCall(toolName string, args map[string]any) bool {
+	v := g.CheckToolCall(toolName, args)
+	switch v.Action {
+	case ActionAuto:
 		return true
-	case "deny":
-		return false
-	case "prompt":
+	case ActionPrompt:
 		if g.Approve != nil {
-			return g.Approve(toolName, risk, command)
+			command, _ := args["command"].(string)
+			return g.Approve(toolName, ClassifyCommand(command), command)
 		}
-		// No approval function — deny by default.
 		return false
 	default:
 		return false

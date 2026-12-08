@@ -3,7 +3,6 @@ package tools
 import (
 	"context"
 	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -152,10 +151,6 @@ func (r *Registry) LoadFromMarkdown(path string) error {
 			}
 			tool.Gatekeeper = &BashGatekeeper{Policy: bp}
 		}
-	// Deprecated: file_write now dispatches to Lua (example/tools/lua/file_write.lua)
-	// via the script: frontmatter; this case is unreachable when that .md is present.
-	case "file_write":
-		tool.Execute = executeFileWrite
 	default:
 		tool.Execute = func(args map[string]any) (string, error) {
 			return "", fmt.Errorf("tool %q has no execution handler", fm.Name)
@@ -186,34 +181,4 @@ func executeBash(args map[string]any) (string, error) {
 		return string(out) + "\nError: " + err.Error(), nil
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-// Deprecated: use the Lua implementation at tools/lua/file_write.lua, which
-// enforces working-directory containment via lib/pathcheck.lua.
-func executeFileWrite(args map[string]any) (string, error) {
-	path, _ := args["path"].(string)
-	if path == "" {
-		return "", fmt.Errorf("missing required argument: path")
-	}
-
-	content, _ := args["content"].(string)
-	appendMode, _ := args["append"].(bool)
-
-	flag := os.O_WRONLY | os.O_CREATE | os.O_TRUNC
-	if appendMode {
-		flag = os.O_WRONLY | os.O_CREATE | os.O_APPEND
-	}
-
-	f, err := os.OpenFile(path, flag, 0644)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	_, err = f.WriteString(content)
-	if err != nil {
-		return "", err
-	}
-
-	return fmt.Sprintf("Successfully wrote %d bytes to %s", len(content), path), nil
 }

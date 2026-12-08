@@ -42,6 +42,19 @@ type StoredMessage = store.StoredMessage
 // CompactionPrefix starts the summary message left by history compaction.
 const CompactionPrefix = store.CompactionPrefix
 
+// ApprovalRequest asks the user whether a tool call may run.
+type ApprovalRequest = core.ApprovalRequest
+
+// ApprovalDecision is the user's answer to an ApprovalRequest.
+type ApprovalDecision = core.ApprovalDecision
+
+// Approval decisions.
+const (
+	Deny         = core.Deny
+	Allow        = core.Allow
+	AllowSession = core.AllowSession
+)
+
 // Server is the HTTP server for the agent system.
 type Server = core.Server
 

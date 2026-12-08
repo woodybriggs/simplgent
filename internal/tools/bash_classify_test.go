@@ -223,3 +223,25 @@ func TestBashDenialError(t *testing.T) {
 		t.Errorf("unexpected error message: %s", errWithReason.Error())
 	}
 }
+
+func TestBashGatekeeperCheckToolCall(t *testing.T) {
+	gk := &BashGatekeeper{Policy: DefaultBashPolicy()}
+	tests := []struct {
+		command, action, risk string
+	}{
+		{"ls -la", ActionAuto, "safe"},
+		{"go build ./...", ActionPrompt, "moderate"},
+		{"rm file.txt", ActionPrompt, "dangerous"},
+		{"rm -rf /", ActionDeny, "blocked"},
+	}
+	for _, tt := range tests {
+		v := gk.CheckToolCall("bash", map[string]any{"command": tt.command})
+		if v.Action != tt.action || v.Risk != tt.risk || v.Scope != tt.risk {
+			t.Errorf("CheckToolCall(%q) = %+v, want action=%s risk=%s", tt.command, v, tt.action, tt.risk)
+		}
+	}
+	bad := &BashGatekeeper{Policy: &BashPolicy{Safe: "yes please"}}
+	if v := bad.CheckToolCall("bash", map[string]any{"command": "ls"}); v.Action != ActionDeny {
+		t.Errorf("unknown policy value should deny, got %+v", v)
+	}
+}

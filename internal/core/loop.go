@@ -56,7 +56,7 @@ type swapInfo struct {
 
 // StreamEvent is emitted by HandleMessage for each meaningful occurrence.
 type StreamEvent struct {
-	Type string `json:"type"` // text, tool_call, tool_result, done, error, canceled, agent_swap
+	Type string `json:"type"` // text, tool_call, tool_result, approval_request, done, error, canceled, agent_swap
 
 	Content    string `json:"content,omitempty"`
 	ToolCallID string `json:"tool_call_id,omitempty"`
@@ -66,6 +66,8 @@ type StreamEvent struct {
 	Agent      string `json:"agent,omitempty"`
 	ThreadID   string `json:"thread_id,omitempty"`
 	Error      string `json:"error,omitempty"`
+
+	Approval *ApprovalRequest `json:"approval,omitempty"` // approval_request
 }
 
 // System is the core agent system. Agents are loaded on demand and can swap via the swap_agent tool.
@@ -76,6 +78,7 @@ type System struct {
 	tools               *tools.Registry
 	llm                 *llm.Client
 	store               *store.Store
+	approvals           approvals // tool calls waiting on the user
 	lua                 markdown.LuaRunner
 	logWriter           io.Writer
 	threads             *ThreadManager
@@ -99,6 +102,57 @@ func sendEvent(events chan<- StreamEvent, event StreamEvent) {
 	case events <- event:
 	default:
 	}
+}
+
+// checkToolPolicy applies the tool's policy to a call, asking the user when
+// it says "prompt". If the call may not run, denial is the tool result to
+// give the agent. err is non-nil only if ctx was canceled while waiting.
+func (s *System) checkToolPolicy(ctx context.Context, tool *tools.Tool, tc llm.ToolCall, args map[string]any, threadID, agent string, emit func(StreamEvent)) (allowed bool, denial string, err error) {
+	if tool.Gatekeeper == nil {
+		return true, "", nil
+	}
+	pc, ok := tool.Gatekeeper.(tools.PolicyChecker)
+	if !ok {
+		if tool.Gatekeeper.ApproveToolCall(tc.Function.Name, args) {
+			return true, "", nil
+		}
+		return false, fmt.Sprintf("Tool %q denied by security policy.", tc.Function.Name), nil
+	}
+
+	v := pc.CheckToolCall(tc.Function.Name, args)
+	risk := ""
+	if v.Risk != "" {
+		risk = " (" + v.Risk + " risk)"
+	}
+	switch v.Action {
+	case tools.ActionAuto:
+		return true, "", nil
+	case tools.ActionPrompt:
+	default:
+		return false, fmt.Sprintf("Tool %q denied by security policy%s. Do not retry it; find another way or ask the user.", tc.Function.Name, risk), nil
+	}
+
+	scope := tc.Function.Name + " calls"
+	if v.Scope != "" {
+		scope = v.Scope + " " + tc.Function.Name + " commands"
+	}
+	ok, err = s.requestApproval(ctx, ApprovalRequest{
+		ThreadID:   threadID,
+		Agent:      agent,
+		Tool:       tc.Function.Name,
+		ToolCallID: tc.ID,
+		Arguments:  tc.Function.Arguments,
+		Risk:       v.Risk,
+		Scope:      scope,
+		key:        tc.Function.Name + "|" + v.Scope,
+	}, emit)
+	if err != nil {
+		return false, "", err
+	}
+	if !ok {
+		return false, fmt.Sprintf("The user denied this %s call%s. Do not retry it unchanged; ask the user how to proceed if you need it.", tc.Function.Name, risk), nil
+	}
+	return true, "", nil
 }
 
 // forwardUntilDone relays a child thread's events until its stream closes.
@@ -162,7 +216,7 @@ func (s *System) storeCanceledToolResult(threadID, toolCallID string, emit func(
 // parent's turn early; a child error reaches the parent in its tool result.
 func forwardChildEvent(event StreamEvent) bool {
 	switch event.Type {
-	case "tool_call", "tool_result":
+	case "tool_call", "tool_result", "approval_request":
 		return true
 	}
 	return false
@@ -1362,9 +1416,14 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 				var toolResult string
 				var execErr error
-				if tool.Gatekeeper != nil && !tool.Gatekeeper.ApproveToolCall(tc.Function.Name, toolArgs) {
-					toolResult = fmt.Sprintf("Tool %q denied by security policy", tc.Function.Name)
-					s.logMsg("[AGENT] <- %s denied by gatekeeper", tc.Function.Name)
+				allowed, denial, err := s.checkToolPolicy(ctx, tool, tc, toolArgs, threadID, currentAgentName, emit)
+				if err != nil {
+					s.storeCanceledToolResult(threadID, tc.ID, emit)
+					return canceled()
+				}
+				if !allowed {
+					toolResult = denial
+					s.logMsg("[AGENT] <- %s denied: %s", tc.Function.Name, denial)
 				} else {
 					var ok bool
 					toolResult, execErr, ok = executeCancelable(ctx, tool.Execute, toolArgs)

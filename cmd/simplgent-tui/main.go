@@ -273,6 +273,8 @@ type model struct {
 
 	cancel context.CancelFunc // stops the running turn; nil when idle
 
+	approvals []simplgent.ApprovalRequest // tool calls waiting on the user, oldest first
+
 	// thread picker (ctrl+r)
 	picking    bool
 	threadList []simplgent.ThreadInfo
@@ -285,6 +287,7 @@ func initialModel() *model {
 	if err != nil {
 		log.Fatal(err)
 	}
+	system.EnableApprovals()
 
 	ti := textinput.New()
 	ti.Placeholder = "Ask anything, delegate everything…"
@@ -345,11 +348,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case pollMsg:
 		m.refreshTasks()
+		m.refreshApprovals()
 		return m, pollLater(m.system)
 
 	case tea.KeyMsg:
 		if m.picking {
 			return m, m.updatePicker(msg)
+		}
+		if len(m.approvals) > 0 {
+			if cmd, handled := m.updateApproval(msg); handled {
+				return m, cmd
+			}
 		}
 		switch msg.Type {
 		case tea.KeyCtrlR:
@@ -434,6 +443,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case streamMsg:
 		m.handleEvent(msg.event)
+		m.refreshApprovals()
 		m.updateViewportContent()
 		return m, nil
 	}
@@ -553,7 +563,6 @@ func (m *model) switchToThread(threadID string) {
 const (
 	headerH = 2 // title line + rule
 	footerH = 1 // key hints
-	inputH  = 3 // border + one line + border
 )
 
 type layout struct {
@@ -563,7 +572,7 @@ type layout struct {
 
 func (m *model) calcLayout() layout {
 	l := layout{}
-	l.bodyH = m.height - headerH - footerH - inputH
+	l.bodyH = m.height - headerH - footerH - lipgloss.Height(m.renderBottom())
 	if l.bodyH < 5 {
 		l.bodyH = 5
 	}
@@ -655,12 +664,19 @@ func (m *model) updateViewportContent() {
 
 func (m *model) renderTool(msg *message, w int) string {
 	icon := toolBar.Render("⚙")
-	if msg.done {
+	waiting := !msg.done && m.awaitingApproval(msg.callID)
+	switch {
+	case msg.done:
 		icon = lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen)).Render("✓")
-	} else {
+	case waiting:
+		icon = approvalTitle.Render("?")
+	default:
 		icon = toolBar.Render(spinnerFrames[m.frame%len(spinnerFrames)])
 	}
 	line := "  " + icon + " " + toolName.Render(msg.content)
+	if waiting {
+		line += approvalTitle.Render(" awaiting approval")
+	}
 	// Arguments are always shown in full: on the same line when they fit,
 	// otherwise as an indented block below. Cached, since they can be long
 	// (e.g. file contents) and the view re-renders on every stream event.
@@ -798,21 +814,7 @@ func (m *model) View() string {
 		body = lipgloss.JoinHorizontal(lipgloss.Top, chat, side)
 	}
 
-	// --- Input ---
-	prompt := lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent2)).Bold(true).Render("❯ ")
-	if m.streaming {
-		prompt = dimStyle.Render("… ")
-	}
-	inBorder := lipgloss.Color(colFaint)
-	if m.focus == focusInput {
-		inBorder = lipgloss.Color(colAccent2)
-	}
-	inputBox := lipgloss.NewStyle().
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(inBorder).
-		Padding(0, 1).
-		Width(max(m.width-2, 1)).
-		Render(prompt + m.input.View())
+	inputBox := m.renderBottom()
 
 	// --- Footer ---
 	escHint := "input"
@@ -829,6 +831,28 @@ func (m *model) View() string {
 	footer := strings.Join(hp, "  ")
 
 	return lipgloss.JoinVertical(lipgloss.Left, header, rule, body, inputBox, footer)
+}
+
+// renderBottom draws what sits under the chat: the oldest pending approval
+// if there is one, otherwise the input box.
+func (m *model) renderBottom() string {
+	if len(m.approvals) > 0 {
+		return m.renderApproval(m.width)
+	}
+	prompt := lipgloss.NewStyle().Foreground(lipgloss.Color(colAccent2)).Bold(true).Render("❯ ")
+	if m.streaming {
+		prompt = dimStyle.Render("… ")
+	}
+	inBorder := lipgloss.Color(colFaint)
+	if m.focus == focusInput {
+		inBorder = lipgloss.Color(colAccent2)
+	}
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(inBorder).
+		Padding(0, 1).
+		Width(max(m.width-2, 1)).
+		Render(prompt + m.input.View())
 }
 
 func (m *model) renderSide(l layout) string {

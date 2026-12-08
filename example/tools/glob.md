@@ -10,10 +10,10 @@ args:
     description: The base directory to search from (defaults to current directory)
   respect_ignore:
     type: boolean
-    description: If true (default), filter entries using .gitignore and .ignore files
+    description: If true (default), filter entries using .gitignore via git check-ignore (git repositories only)
   show_hidden:
     type: boolean
-    description: If true, include files and folders starting with '.' (default false)
+    description: If true, include paths containing hidden segments like .git (default false, excludes any path with a hidden segment)
 script: lua/glob.lua
 policy:
   modules:
@@ -24,8 +24,12 @@ policy:
 
 Find files and directories matching a glob pattern.
 
-By default, dotfiles and entries matching `.gitignore` / `.ignore` patterns are
-excluded. Set `show_hidden: true` or `respect_ignore: false` to override.
+By default, any path containing a hidden segment (a component starting with `.`,
+such as `.git/` or a dotfile at any depth) is excluded; set `show_hidden: true`
+to include those. With `respect_ignore: true` (default), entries are filtered
+using `.gitignore` via `git check-ignore` — this works only inside git
+repositories and does not support `.ignore` files; set `respect_ignore: false`
+to disable. `pattern` and `path` are validated and reject shell metacharacters.
 
 ### Pattern syntax
 - `*` matches any characters except `/`
