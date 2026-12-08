@@ -10,12 +10,15 @@ import (
 	"simplgent/internal/store"
 )
 
-// emptyHandler serves main-model responses in order from bodies; each call
-// pops the next response. Summarizer prompts never arrive in these tests.
-func emptyHandler(t *testing.T, responses []string) (http.HandlerFunc, func() int) {
+// emptyHandler serves main-model responses in order from responses; each call
+// pops the next response. It also records every request body, returned by the
+// captured accessor. Summarizer prompts never arrive in these tests. Safe for
+// concurrent use: all state is guarded by the same mutex.
+func emptyHandler(t *testing.T, responses []string) (http.HandlerFunc, func() int, func() []string) {
 	t.Helper()
 	var mu sync.Mutex
 	n := 0
+	var bodies []string
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		if strings.Contains(string(body), "conversation summarizer") {
@@ -25,6 +28,7 @@ func emptyHandler(t *testing.T, responses []string) (http.HandlerFunc, func() in
 		mu.Lock()
 		i := n
 		n++
+		bodies = append(bodies, string(body))
 		mu.Unlock()
 		if i >= len(responses) {
 			t.Errorf("unexpected extra model call #%d", i+1)
@@ -38,14 +42,22 @@ func emptyHandler(t *testing.T, responses []string) (http.HandlerFunc, func() in
 		mu.Lock()
 		defer mu.Unlock()
 		return n
+	}, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]string, len(bodies))
+		copy(out, bodies)
+		return out
 	}
 }
 
 // TestEmptyCompletionRetried verifies that a completion with neither text nor
-// tool calls is retried rather than returned as the turn's answer: the second
-// response wins and the history holds exactly one assistant message.
+// tool calls forces a follow-up turn rather than being returned as the turn's
+// answer: the second response wins, the follow-up request carries the empty-
+// response nudge, the nudge is never persisted, and history holds exactly one
+// assistant message.
 func TestEmptyCompletionRetried(t *testing.T) {
-	handler, calls := emptyHandler(t, []string{
+	handler, calls, bodies := emptyHandler(t, []string{
 		`{"choices":[{"delta":{"role":"assistant","content":""}}]}`,
 		`{"choices":[{"delta":{"content":"recovered"}}]}`,
 	})
@@ -57,6 +69,16 @@ func TestEmptyCompletionRetried(t *testing.T) {
 
 	if got := calls(); got != 2 {
 		t.Errorf("model calls = %d, want 2 (1 empty + 1 retry)", got)
+	}
+	reqs := bodies()
+	if len(reqs) != 2 {
+		t.Fatalf("captured request bodies = %d, want 2", len(reqs))
+	}
+	if !strings.Contains(reqs[1], "previous response was empty") {
+		t.Errorf("second request lacks the forced-turn nudge")
+	}
+	if strings.Contains(reqs[0], "previous response was empty") {
+		t.Errorf("first request unexpectedly contains the forced-turn nudge")
 	}
 
 	hist, err := s.store.Load(tid)
@@ -76,15 +98,16 @@ func TestEmptyCompletionRetried(t *testing.T) {
 }
 
 // TestEmptyCompletionFailsAfterRetries verifies that persistently empty
-// responses fail the turn with an error after maxEmptyRetries instead of
-// returning an empty answer, and that no empty assistant message is stored.
+// responses fail the turn with an error after maxEmptyRetries (with a forced
+// follow-up turn on the first retry) instead of returning an empty answer,
+// and that no empty assistant message is stored.
 func TestEmptyCompletionFailsAfterRetries(t *testing.T) {
 	empty := `{"choices":[{"delta":{"role":"assistant","content":""}}]}`
 	responses := make([]string, 0, maxEmptyRetries+1)
 	for i := 0; i <= maxEmptyRetries; i++ {
 		responses = append(responses, empty)
 	}
-	handler, calls := emptyHandler(t, responses)
+	handler, calls, bodies := emptyHandler(t, responses)
 	s := newCancelTestSystem(t, handler, nil)
 
 	events, tid := s.HandleMessage("go", "")
@@ -102,6 +125,10 @@ func TestEmptyCompletionFailsAfterRetries(t *testing.T) {
 	}
 	if got, want := calls(), maxEmptyRetries+1; got != want {
 		t.Errorf("model calls = %d, want %d (initial + %d retries)", got, want, maxEmptyRetries)
+	}
+	reqs := bodies()
+	if len(reqs) < 2 || !strings.Contains(reqs[1], "previous response was empty") {
+		t.Errorf("second request should contain the forced-turn nudge (captured %d bodies)", len(reqs))
 	}
 
 	hist, err := s.store.Load(tid)

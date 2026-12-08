@@ -825,6 +825,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 	swapCount := 0
 	emptyRetries := 0
+	forcedTurn := false // a follow-up turn was appended after an empty completion
 	var promptTokens int // from the last LLM response usage
 
 	// canceled ends the turn because ctx was canceled (the user stopped it).
@@ -1022,12 +1023,27 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			s.logMsg("[AGENT] usage: prompt=%d completion=%d total=%d", lastUsage.PromptTokens, lastUsage.CompletionTokens, lastUsage.TotalTokens)
 		}
 		// A completion with no text and no tool calls is never a legitimate
-		// answer (the upstream dropped the response). Retry it; after
-		// maxEmptyRetries, fail the turn loudly instead of returning "".
+		// answer (the upstream dropped the response). Force a follow-up turn
+		// on the first empty completion, then retry; after maxEmptyRetries,
+		// fail the turn loudly instead of returning "".
 		if len(toolCalls) == 0 && content.Len() == 0 {
 			emptyRetries++
 			if emptyRetries <= maxEmptyRetries {
-				s.logMsg("[AGENT] empty completion, retrying (%d/%d)", emptyRetries, maxEmptyRetries)
+				if !forcedTurn {
+					// Transient nudge (never stored): instead of re-sending
+					// the identical request, append a follow-up turn asking
+					// the model for an actual answer. Lives only in the
+					// in-memory message slice, same convention as the
+					// context-window hint above.
+					messages = append(messages, llm.Message{
+						Role:    "user",
+						Content: "[System] Your previous response was empty. Please provide your final answer now.",
+					})
+					forcedTurn = true
+					s.logMsg("[AGENT] empty completion, forcing follow-up turn (%d/%d)", emptyRetries, maxEmptyRetries)
+				} else {
+					s.logMsg("[AGENT] empty completion, retrying (%d/%d)", emptyRetries, maxEmptyRetries)
+				}
 				continue
 			}
 			s.logMsg("[AGENT] empty completion after %d retries", maxEmptyRetries)
@@ -1035,6 +1051,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			return "", fmt.Errorf("model returned an empty response after %d retries", maxEmptyRetries)
 		}
 		emptyRetries = 0
+		forcedTurn = false
 
 		if len(toolCalls) == 0 {
 			s.logMsg("[AGENT] responding with text (%d chars)", content.Len())
