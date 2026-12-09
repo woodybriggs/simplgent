@@ -112,6 +112,7 @@ Root thread (user conversation)
 - **`check_task`** — poll an async task for completion.
 - **`await_task`** — block until a specific task completes, forwarding its
   streaming events to the parent.
+- **`stop_task`** — cancel a running async task.
 - **`list_tasks`** — enumerate all tracked child threads.
 
 Child threads are isolated: they cannot spawn further children, and they receive
@@ -395,6 +396,48 @@ tools:
 ---
 ```
 
+### Rolling compaction (`compact_every`)
+
+For agents that make many context-heavy tool calls (file reads, searches), set
+`compact_every: N` to summarize the turn's tool activity after every N tool
+rounds:
+
+```yaml
+---
+name: explorer
+model: mimo-v2.6-flash
+compact_every: 1   # summarize after every tool round
+tools:
+  - file_read
+---
+```
+
+After each Nth round, everything between the turn's user message (the task)
+and the latest round (earlier tool calls, results and the previous rolling
+summary) is replaced by a single fresh summary. The summary has three sections:
+*Done*, *Findings* and *Next step*. A note after it tells the agent to continue
+rather than restart. The task, earlier turns and the latest round stay
+verbatim, so the agent always sees its newest results first-hand and the turn's
+context stays roughly one summary plus one round in size. The first round is
+never compacted, since nothing comes before it. The summarizer uses the agent's
+own model and costs one extra LLM call per compaction. If it fails, or writes
+tool calls instead of a summary, the raw messages are kept. Agents using this
+should be told how to read the summary: see `agents/explorer.md`. Rounds that call `swap_agent` are never compacted. Omit the key (or set
+`0`) to turn it off.
+
+### Thinking (`reasoning_effort`)
+
+When the model streams its reasoning (`reasoning_content` or `reasoning` in
+the chat-completions delta, as llama.cpp, DeepSeek and most OpenAI-compatible
+servers do), the TUI shows it live as a dimmed "thinking" block above the
+answer. Once the answer starts, the block folds to one line; `ctrl+t` expands
+or folds all of them. Thinking is display-only: it is never stored in the
+thread or sent back to the model.
+
+Set `reasoning_effort: low | medium | high` in an agent's frontmatter to send
+`reasoning_effort` with its requests. Omit it to leave the server's default.
+Models that don't reason ignore it.
+
 ### Example: runtime context injection
 
 **`agents/includes/runtime.lua`:**
@@ -444,6 +487,7 @@ the execution loop, thread lifecycle, and context.
 | `delegate_task` | Spawn an async child thread (returns immediately) |
 | `check_task` | Poll an async task for completion |
 | `await_task` | Block until a task completes, stream its events |
+| `stop_task` | Cancel a running async task |
 | `list_tasks` | Enumerate all tracked child threads |
 | `compact_history` | Summarize old messages to free context window |
 | `swap_agent` | Switch the active agent |
@@ -475,7 +519,8 @@ Async delegation. Returns a task ID immediately.
 }
 ```
 
-Use `check_task` or `await_task` to retrieve the result later.
+Use `check_task` or `await_task` to retrieve the result later, or `stop_task`
+to cancel it.
 
 ### `compact_history`
 

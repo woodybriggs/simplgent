@@ -59,7 +59,7 @@ type swapInfo struct {
 
 // StreamEvent is emitted by HandleMessage for each meaningful occurrence.
 type StreamEvent struct {
-	Type string `json:"type"` // text, tool_call, tool_result, approval_request, done, error, canceled, agent_swap
+	Type string `json:"type"` // text, thinking, tool_call, tool_result, approval_request, done, error, canceled, agent_swap
 
 	Content    string `json:"content,omitempty"`
 	ToolCallID string `json:"tool_call_id,omitempty"`
@@ -105,124 +105,6 @@ func sendEvent(events chan<- StreamEvent, event StreamEvent) {
 	case events <- event:
 	default:
 	}
-}
-
-// checkToolPolicy applies the tool's policy to a call, asking the user when
-// it says "prompt". If the call may not run, denial is the tool result to
-// give the agent. err is non-nil only if ctx was canceled while waiting.
-func (s *System) checkToolPolicy(ctx context.Context, tool *tools.Tool, tc llm.ToolCall, args map[string]any, threadID, agent string, emit func(StreamEvent)) (allowed bool, denial string, err error) {
-	if tool.Gatekeeper == nil {
-		return true, "", nil
-	}
-	pc, ok := tool.Gatekeeper.(tools.PolicyChecker)
-	if !ok {
-		if tool.Gatekeeper.ApproveToolCall(tc.Function.Name, args) {
-			return true, "", nil
-		}
-		return false, fmt.Sprintf("Tool %q denied by security policy.", tc.Function.Name), nil
-	}
-
-	v := pc.CheckToolCall(tc.Function.Name, args)
-	risk := ""
-	if v.Risk != "" {
-		risk = " (" + v.Risk + " risk)"
-	}
-	switch v.Action {
-	case tools.ActionAuto:
-		return true, "", nil
-	case tools.ActionPrompt:
-	default:
-		return false, fmt.Sprintf("Tool %q denied by security policy%s. Do not retry it; find another way or ask the user.", tc.Function.Name, risk), nil
-	}
-
-	scope := tc.Function.Name + " calls"
-	if v.Scope != "" {
-		scope = v.Scope + " " + tc.Function.Name + " commands"
-	}
-	ok, err = s.requestApproval(ctx, ApprovalRequest{
-		ThreadID:   threadID,
-		Agent:      agent,
-		Tool:       tc.Function.Name,
-		ToolCallID: tc.ID,
-		Arguments:  tc.Function.Arguments,
-		Risk:       v.Risk,
-		Scope:      scope,
-		key:        tc.Function.Name + "|" + v.Scope,
-	}, emit)
-	if err != nil {
-		return false, "", err
-	}
-	if !ok {
-		return false, fmt.Sprintf("The user denied this %s call%s. Do not retry it unchanged; ask the user how to proceed if you need it.", tc.Function.Name, risk), nil
-	}
-	return true, "", nil
-}
-
-// forwardUntilDone relays a child thread's events until its stream closes.
-// It returns false if ctx is canceled first.
-func forwardUntilDone(ctx context.Context, mt *ManagedThread, emit func(StreamEvent)) bool {
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case event, ok := <-mt.Events:
-			if !ok {
-				return true
-			}
-			if forwardChildEvent(event) {
-				emit(event)
-			}
-		}
-	}
-}
-
-// executeCancelable runs a tool but stops waiting if ctx is canceled; ok is
-// false in that case. Each run has its own sandbox, so an abandoned run
-// finishes (or times out) on its own without touching later turns.
-func executeCancelable(ctx context.Context, exec func(map[string]any) (string, error), args map[string]any) (result string, err error, ok bool) {
-	type out struct {
-		result string
-		err    error
-	}
-	done := make(chan out, 1)
-	go func() {
-		r, e := exec(args)
-		done <- out{r, e}
-	}()
-	select {
-	case o := <-done:
-		return o.result, o.err, true
-	case <-ctx.Done():
-		return "", nil, false
-	}
-}
-
-// canceledToolResult is recorded for a tool call cut short by a cancel.
-const canceledToolResult = "Canceled by the user before this tool call finished."
-
-// storeCanceledToolResult records the result of a tool call interrupted by a
-// cancel, so the history stays well formed.
-func (s *System) storeCanceledToolResult(threadID, toolCallID string, emit func(StreamEvent)) {
-	emit(StreamEvent{Type: "tool_result", ToolCallID: toolCallID, Result: canceledToolResult})
-	s.store.Append(threadID, store.StoredMessage{
-		Role:    "tool",
-		Content: store.PartsFromToolResult(toolCallID, canceledToolResult),
-	})
-}
-
-// forwardChildEvent reports whether a child thread's event should be relayed
-// to the parent's stream. Only tool activity is shown, as progress. The
-// child's text is its answer to the parent: it comes back as the tool result,
-// and the parent decides what to tell the user. Forwarding it as well made
-// the user see the answer twice (child text, then the parent's summary).
-// The child's done/error/agent_swap events would also end or relabel the
-// parent's turn early; a child error reaches the parent in its tool result.
-func forwardChildEvent(event StreamEvent) bool {
-	switch event.Type {
-	case "tool_call", "tool_result", "approval_request":
-		return true
-	}
-	return false
 }
 
 func (s *System) logMsg(format string, args ...any) {
@@ -572,7 +454,7 @@ func (s *System) compactThread(threadID, agentName, model string, keepLast int, 
 	}
 
 	s.logMsg("[AGENT:%s] compacting: %d old messages -> summary", agentName, len(oldMessages))
-	ch, err := s.llm.ChatStream(context.Background(), model, summaryMsgs, nil, threadID)
+	ch, err := s.llm.ChatStream(context.Background(), model, summaryMsgs, nil, threadID, "")
 	if err != nil {
 		return "", nil, fmt.Errorf("calling LLM for summarization: %w", err)
 	}
@@ -819,6 +701,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 	})
 
 	swapCount := 0
+	toolRounds := 0  // tool rounds completed this turn, for compact_every
 	emptyNudges := 0 // consecutive empty completions nudged so far in this turn
 	var promptTokens int // from the last LLM response usage
 
@@ -862,8 +745,8 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		// added, since some upstreams reject duplicate tool names.
 		var toolDefs []tools.ToolDefinition
 		seenTools := make(map[string]bool)
-		for _, builtin := range []string{"do_task", "delegate_task", "check_task", "await_task", "list_tasks", "compact_history", "swap_agent", "reload"} {
-			if !isMainBus && (builtin == "do_task" || builtin == "delegate_task" || builtin == "check_task" || builtin == "await_task" || builtin == "list_tasks" || builtin == "compact_history") {
+		for _, builtin := range []string{"do_task", "delegate_task", "check_task", "await_task", "stop_task", "list_tasks", "compact_history", "swap_agent", "reload"} {
+			if !isMainBus && (builtin == "do_task" || builtin == "delegate_task" || builtin == "check_task" || builtin == "await_task" || builtin == "stop_task" || builtin == "list_tasks" || builtin == "compact_history") {
 				continue
 			}
 			if t, ok := s.tools.Get(builtin); ok {
@@ -927,7 +810,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			busIn = bus.ToChild
 		}
 		s.logMsg("[AGENT] calling model %s", agent.Model)
-		ch, err := s.llm.ChatStream(ctx, agent.Model, allMessages, toolDefs, threadID)
+		ch, err := s.llm.ChatStream(ctx, agent.Model, allMessages, toolDefs, threadID, agent.ReasoningEffort)
 		if ctx.Err() != nil {
 			return canceled()
 		}
@@ -969,6 +852,12 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					continue
 				}
 				delta := chunk.Choices[0].Delta
+
+				// Thinking is shown live but never stored or sent back:
+				// the next request carries only the answer and tool calls.
+				if thinking := delta.Thinking(); thinking != "" {
+					emit(StreamEvent{Type: "thinking", Content: thinking})
+				}
 
 				if delta.Content != "" {
 					content.WriteString(delta.Content)
@@ -1309,6 +1198,38 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					Content: store.PartsFromToolResult(tc.ID, result),
 				})
 
+			case "stop_task":
+				var args struct {
+					TaskID string `json:"task_id"`
+				}
+				json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				s.logMsg("[AGENT:%s] -> stop_task(%s)", currentAgentName, shortID(args.TaskID))
+				emit(StreamEvent{
+					Type:       "tool_call",
+					ToolCallID: tc.ID,
+					ToolName:   tc.Function.Name,
+					Arguments:  tc.Function.Arguments,
+				})
+
+				result := s.stopTask(ctx, threadID, args.TaskID)
+				s.logMsg("[AGENT:%s] <- stop_task(%s): %s", currentAgentName, shortID(args.TaskID), truncate(result, 100))
+
+				emit(StreamEvent{
+					Type:       "tool_result",
+					ToolCallID: tc.ID,
+					Result:     result,
+				})
+
+				messages = append(messages, llm.Message{
+					Role:       "tool",
+					Content:    result,
+					ToolCallID: tc.ID,
+				})
+				s.store.Append(threadID, store.StoredMessage{
+					Role:    "tool",
+					Content: store.PartsFromToolResult(tc.ID, result),
+				})
+
 			case "list_tasks":
 				s.logMsg("[AGENT:%s] -> list_tasks()", currentAgentName)
 				emit(StreamEvent{
@@ -1501,6 +1422,25 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			}
 		}
 
+		// Per-agent rolling compaction (compact_every: N): every N tool
+		// rounds, fold this turn's tool activity into one summary. Skipped on
+		// a swap round: the swap's tool result is appended below and must
+		// still find its swap_agent call. A failure keeps the raw messages.
+		if len(toolCalls) > 0 && swapRequest == nil && agent.CompactEvery > 0 {
+			toolRounds++
+			if toolRounds%agent.CompactEvery == 0 {
+				newMsgs, ok, cerr := s.compactTurn(ctx, threadID, currentAgentName, agent.Model, userMessage)
+				switch {
+				case ctx.Err() != nil:
+					return canceled()
+				case cerr != nil:
+					s.logMsg("[AGENT:%s] compact_turn failed, keeping raw messages: %v", currentAgentName, cerr)
+				case ok:
+					messages = newMsgs
+				}
+			}
+		}
+
 		// Auto-compaction at natural breaks: a long tool-using stretch
 		// just finished. Classify the latest tool result.
 		if len(toolCalls) > 0 {
@@ -1550,6 +1490,9 @@ func (s *System) loadAgent(name string, meta *markdown.ThreadMeta) (*markdown.Ag
 		Model:  fm.Model,
 		Tools:  fm.Tools,
 		Prompt: body,
+
+		CompactEvery:    fm.CompactEvery,
+		ReasoningEffort: fm.ReasoningEffort,
 	}
 
 	s.injectToolRegistry(agent)
@@ -1572,33 +1515,4 @@ func (s *System) injectToolRegistry(agent *markdown.Agent) {
 		sb.WriteString("\n")
 	}
 	agent.Prompt += sb.String()
-}
-
-func truncate(s string, max int) string {
-	s = strings.ReplaceAll(s, "\n", " ")
-	if len(s) > max {
-		return s[:max] + "..."
-	}
-	return s
-}
-
-// shortID returns the first 8 characters of an ID, or the full string if shorter.
-func shortID(id string) string {
-	if len(id) <= 8 {
-		return id
-	}
-	return id[:8]
-}
-
-func summarizeArgs(args map[string]any) string {
-	if args == nil {
-		return ""
-	}
-	parts := make([]string, 0, len(args))
-	for k, v := range args {
-		s := fmt.Sprintf("%v", v)
-		s = truncate(s, 80)
-		parts = append(parts, fmt.Sprintf("%s=%s", k, s))
-	}
-	return strings.Join(parts, ", ")
 }

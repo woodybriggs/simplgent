@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"sync"
+
+	"simplgent/internal/llm"
+	"simplgent/internal/tools"
 )
 
 // ApprovalRequest asks the user whether a tool call may run. It is raised
@@ -128,4 +131,55 @@ func (s *System) requestApproval(ctx context.Context, req ApprovalRequest, emit 
 		a.mu.Unlock()
 		return false, ctx.Err()
 	}
+}
+
+// checkToolPolicy applies the tool's policy to a call, asking the user when
+// it says "prompt". If the call may not run, denial is the tool result to
+// give the agent. err is non-nil only if ctx was canceled while waiting.
+func (s *System) checkToolPolicy(ctx context.Context, tool *tools.Tool, tc llm.ToolCall, args map[string]any, threadID, agent string, emit func(StreamEvent)) (allowed bool, denial string, err error) {
+	if tool.Gatekeeper == nil {
+		return true, "", nil
+	}
+	pc, ok := tool.Gatekeeper.(tools.PolicyChecker)
+	if !ok {
+		if tool.Gatekeeper.ApproveToolCall(tc.Function.Name, args) {
+			return true, "", nil
+		}
+		return false, fmt.Sprintf("Tool %q denied by security policy.", tc.Function.Name), nil
+	}
+
+	v := pc.CheckToolCall(tc.Function.Name, args)
+	risk := ""
+	if v.Risk != "" {
+		risk = " (" + v.Risk + " risk)"
+	}
+	switch v.Action {
+	case tools.ActionAuto:
+		return true, "", nil
+	case tools.ActionPrompt:
+	default:
+		return false, fmt.Sprintf("Tool %q denied by security policy%s. Do not retry it; find another way or ask the user.", tc.Function.Name, risk), nil
+	}
+
+	scope := tc.Function.Name + " calls"
+	if v.Scope != "" {
+		scope = v.Scope + " " + tc.Function.Name + " commands"
+	}
+	ok, err = s.requestApproval(ctx, ApprovalRequest{
+		ThreadID:   threadID,
+		Agent:      agent,
+		Tool:       tc.Function.Name,
+		ToolCallID: tc.ID,
+		Arguments:  tc.Function.Arguments,
+		Risk:       v.Risk,
+		Scope:      scope,
+		key:        tc.Function.Name + "|" + v.Scope,
+	}, emit)
+	if err != nil {
+		return false, "", err
+	}
+	if !ok {
+		return false, fmt.Sprintf("The user denied this %s call%s. Do not retry it unchanged; ask the user how to proceed if you need it.", tc.Function.Name, risk), nil
+	}
+	return true, "", nil
 }

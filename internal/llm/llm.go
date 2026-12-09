@@ -70,6 +70,8 @@ type chatRequest struct {
 	Tools         []tools.ToolDefinition `json:"tools,omitempty"`
 	Stream        bool                 `json:"stream"`
 	StreamOptions *streamOptions       `json:"stream_options,omitempty"`
+
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 type streamOptions struct {
@@ -96,6 +98,16 @@ type StreamDelta struct {
 	Role      string           `json:"role,omitempty"`
 	Content   string           `json:"content,omitempty"`
 	ToolCalls []StreamToolCall `json:"tool_calls,omitempty"`
+
+	// ReasoningContent is the model's thinking, streamed before its answer.
+	// Reasoning is the same under the name some servers use instead.
+	ReasoningContent string `json:"reasoning_content,omitempty"`
+	Reasoning        string `json:"reasoning,omitempty"`
+}
+
+// Thinking returns the delta's thinking text under either field name.
+func (d StreamDelta) Thinking() string {
+	return d.ReasoningContent + d.Reasoning
 }
 
 type StreamToolCall struct {
@@ -158,14 +170,16 @@ func (c *Client) GetModelContextWindow(model string) int {
 }
 
 // ChatStream streams a chat completion. Canceling ctx aborts the request and
-// closes the returned channel.
-func (c *Client) ChatStream(ctx context.Context, model string, messages []Message, toolDefs []tools.ToolDefinition, threadID string) (<-chan StreamChunk, error) {
+// closes the returned channel. reasoningEffort ("low", "medium", "high") asks
+// a reasoning model to think first; empty leaves the server's default.
+func (c *Client) ChatStream(ctx context.Context, model string, messages []Message, toolDefs []tools.ToolDefinition, threadID, reasoningEffort string) (<-chan StreamChunk, error) {
 	req := chatRequest{
-		Model:         model,
-		Messages:      messages,
-		Tools:         toolDefs,
-		Stream:        true,
-		StreamOptions: &streamOptions{IncludeUsage: true},
+		Model:           model,
+		Messages:        messages,
+		Tools:           toolDefs,
+		Stream:          true,
+		StreamOptions:   &streamOptions{IncludeUsage: true},
+		ReasoningEffort: reasoningEffort,
 	}
 
 	body, err := json.Marshal(req)

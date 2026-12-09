@@ -7,6 +7,7 @@ tools:
   - delegate_task
   - check_task
   - await_task
+  - stop_task
   - list_tasks
   - swap_agent
 ---

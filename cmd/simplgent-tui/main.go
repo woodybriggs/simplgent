@@ -52,7 +52,15 @@ var (
 	panelTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colText))
 
 	keyArgStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(colAmber))
+
+	thinkingBar  = lipgloss.NewStyle().Foreground(lipgloss.Color(colFaint))
+	thinkingHead = lipgloss.NewStyle().Foreground(lipgloss.Color(colDim)).Italic(true)
+	thinkingText = lipgloss.NewStyle().Foreground(lipgloss.Color(colDim)).Italic(true)
 )
+
+// thinkingTail is how many of its latest lines a thinking block shows while it
+// streams. Once done it folds to one summary line unless ctrl+t expands it.
+const thinkingTail = 6
 
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
@@ -210,7 +218,7 @@ const (
 // --- Types ---
 
 type message struct {
-	role    string // user, assistant, tool, swap
+	role    string // user, assistant, thinking, tool, swap
 	content string
 	args    string // tool call arguments, raw JSON
 	result  string // tool result, once received
@@ -218,6 +226,9 @@ type message struct {
 	agent   string
 	done    bool
 	isErr   bool
+
+	started time.Time     // thinking: when it began
+	took    time.Duration // thinking: how long it ran, once done
 
 	// markdown render cache
 	rendered    string
@@ -266,6 +277,8 @@ type model struct {
 	toolCalls  int
 	turns      int
 	followTail bool
+
+	showThinking bool // ctrl+t: expand finished thinking instead of folding it
 
 	focus        focusArea
 	tasks        []taskEntry
@@ -386,6 +399,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(cmds...)
 		case tea.KeyCtrlC:
 			return m, tea.Quit
+		case tea.KeyCtrlO:
+			m.showThinking = !m.showThinking
+			m.updateViewportContent()
+			return m, nil
 		case tea.KeyCtrlL:
 			m.messages = nil
 			m.err = nil
@@ -491,8 +508,30 @@ func (m *model) updatePicker(msg tea.KeyMsg) tea.Cmd {
 	return nil
 }
 
+// endThinking folds the thinking block that is still streaming, if any: the
+// model has moved on to its answer or a tool call.
+func (m *model) endThinking() {
+	if n := len(m.messages); n > 0 && m.messages[n-1].role == "thinking" && !m.messages[n-1].done {
+		m.messages[n-1].done = true
+		m.messages[n-1].took = time.Since(m.messages[n-1].started)
+	}
+}
+
 func (m *model) handleEvent(ev simplgent.StreamEvent) {
+	if ev.Type != "thinking" {
+		m.endThinking()
+	}
 	switch ev.Type {
+	case "thinking":
+		if n := len(m.messages); n > 0 && m.messages[n-1].role == "thinking" && !m.messages[n-1].done {
+			m.messages[n-1].content += ev.Content
+		} else {
+			// A new thinking block ends any answer text before it.
+			if n > 0 && m.messages[n-1].role == "assistant" {
+				m.messages[n-1].done = true
+			}
+			m.messages = append(m.messages, message{role: "thinking", content: ev.Content, agent: m.agent, started: time.Now()})
+		}
 	case "text":
 		if n := len(m.messages); n > 0 && m.messages[n-1].role == "assistant" && !m.messages[n-1].done {
 			m.messages[n-1].content += ev.Content
@@ -526,6 +565,9 @@ func (m *model) handleEvent(ev simplgent.StreamEvent) {
 		m.endTurn()
 	case "canceled":
 		for i := range m.messages {
+			if m.messages[i].role == "thinking" && !m.messages[i].done {
+				m.messages[i].took = time.Since(m.messages[i].started)
+			}
 			m.messages[i].done = true
 		}
 		m.messages = append(m.messages, message{role: "note", content: "turn canceled", done: true})
@@ -633,6 +675,8 @@ func (m *model) updateViewportContent() {
 				head += " " + dimStyle.Render("streaming…")
 			}
 			sb.WriteString(head + "\n" + withBar(renderBody(msg, w-2), assistantBar, "┃") + "\n")
+		case "thinking":
+			sb.WriteString(m.renderThinking(msg, w) + "\n")
 		case "tool":
 			sb.WriteString(m.renderTool(msg, w) + "\n")
 		case "note":
@@ -660,6 +704,40 @@ func (m *model) updateViewportContent() {
 	if m.followTail {
 		m.vp.GotoBottom()
 	}
+}
+
+// renderThinking draws a thinking block: its latest lines while it streams,
+// then a one-line summary, or all of it while ctrl+t has thinking expanded.
+func (m *model) renderThinking(msg *message, w int) string {
+	text := strings.TrimSpace(msg.content)
+	var head string
+	if !msg.done {
+		head = thinkingHead.Render("✻ thinking…")
+	} else {
+		head = thinkingHead.Render(fmt.Sprintf("✻ thought for %s", formatTook(msg.took)))
+		if !m.showThinking {
+			return head + " " + faintStyle.Render("(^t to expand)")
+		}
+	}
+	if text == "" {
+		return head
+	}
+	lines := trimLines(wrap(text, w-2))
+	if !msg.done && len(lines) > thinkingTail {
+		lines = lines[len(lines)-thinkingTail:]
+	}
+	for i, l := range lines {
+		lines[i] = thinkingText.Render(strings.TrimRight(l, " "))
+	}
+	return head + "\n" + withBar(strings.Join(lines, "\n"), thinkingBar, "│")
+}
+
+// formatTook renders a thinking duration as "4s", "1m12s", or "<1s".
+func formatTook(d time.Duration) string {
+	if d < time.Second {
+		return "<1s"
+	}
+	return d.Round(time.Second).String()
 }
 
 func (m *model) renderTool(msg *message, w int) string {
@@ -822,7 +900,7 @@ func (m *model) View() string {
 		escHint = "stop"
 	}
 	hints := []struct{ k, d string }{
-		{"tab", "focus"}, {"enter", "send"}, {"esc", escHint}, {"↑↓", "tasks"}, {"pgup/pgdn", "scroll"}, {"^r", "resume"}, {"^n", "new"}, {"^l", "clear"}, {"^c", "quit"},
+		{"tab", "focus"}, {"enter", "send"}, {"esc", escHint}, {"↑↓", "tasks"}, {"pgup/pgdn", "scroll"}, {"^r", "resume"}, {"^n", "new"}, {"^t", "thinking"}, {"^l", "clear"}, {"^c", "quit"},
 	}
 	var hp []string
 	for _, h := range hints {

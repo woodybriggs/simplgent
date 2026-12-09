@@ -6,6 +6,11 @@ type Agent struct {
 	Model  string
 	Tools  []string
 	Prompt string
+	// CompactEvery, when > 0, summarizes the current turn's tool activity
+	// after every N tool rounds (see core.compactTurn).
+	CompactEvery int
+	// ReasoningEffort is sent with each request ("" = server default).
+	ReasoningEffort string
 }
 
 func LoadAgent(path string) (*Agent, error) {
@@ -19,5 +24,8 @@ func LoadAgent(path string) (*Agent, error) {
 		Model:  fm.Model,
 		Tools:  fm.Tools,
 		Prompt: body,
+
+		CompactEvery:    fm.CompactEvery,
+		ReasoningEffort: fm.ReasoningEffort,
 	}, nil
 }

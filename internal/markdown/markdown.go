@@ -19,18 +19,20 @@ type ThreadMeta struct {
 }
 
 type FrontMatter struct {
-	Name          string              `yaml:"name"`
-	Description   string              `yaml:"description"`
-	Model         string              `yaml:"model"`
-	System        int                 `yaml:"system"` // 1 = decision agent (system one), 2 = conversational agent (default)
-	ContextLength int                 `yaml:"context_length"`
-	Tools         []string            `yaml:"tools"`
-	Args          map[string]ArgDef   `yaml:"args"`
-	State         map[string]ArgDef   `yaml:"state"` // system:1 — state fields passed to the model
-	Questions     map[string]Question `yaml:"questions"`
-	Script        string              `yaml:"script"`
-	Policy        *luasbox.ToolPolicy `yaml:"policy"`
-	ToolPolicy    map[string]string   `yaml:"tool_policy"`
+	Name            string              `yaml:"name"`
+	Description     string              `yaml:"description"`
+	Model           string              `yaml:"model"`
+	System          int                 `yaml:"system"` // 1 = decision agent (system one), 2 = conversational agent (default)
+	ContextLength   int                 `yaml:"context_length"`
+	CompactEvery    int                 `yaml:"compact_every"`    // roll the turn's tool work into a summary every N tool rounds (0 = off)
+	ReasoningEffort string              `yaml:"reasoning_effort"` // "low", "medium" or "high": ask a reasoning model to think first ("" = server default)
+	Tools           []string            `yaml:"tools"`
+	Args            map[string]ArgDef   `yaml:"args"`
+	State           map[string]ArgDef   `yaml:"state"` // system:1 — state fields passed to the model
+	Questions       map[string]Question `yaml:"questions"`
+	Script          string              `yaml:"script"`
+	Policy          *luasbox.ToolPolicy `yaml:"policy"`
+	ToolPolicy      map[string]string   `yaml:"tool_policy"`
 }
 
 // Question defines a typed question for a system:1 decision agent.

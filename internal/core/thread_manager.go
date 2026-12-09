@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // ThreadStatus represents the state of a managed thread.
@@ -298,4 +299,36 @@ func (tm *ThreadManager) String() string {
 	tm.mu.RLock()
 	defer tm.mu.RUnlock()
 	return fmt.Sprintf("ThreadManager: %d threads (%d active)", len(tm.threads), tm.ActiveCount())
+}
+
+// stopTaskGrace is how long stop_task waits for a canceled task to wind down
+// before reporting that the stop was requested but not yet confirmed.
+var stopTaskGrace = 5 * time.Second
+
+// stopTask cancels a background task owned by parentID and returns the tool
+// result text. Only the parent's own tasks may be stopped; a task that has
+// already finished is left alone and its outcome reported.
+func (s *System) stopTask(ctx context.Context, parentID, taskID string) string {
+	managed, ok := s.threads.Get(taskID)
+	if !ok || managed.ParentID != parentID {
+		return fmt.Sprintf("Unknown task ID: %s", taskID)
+	}
+	if status, _ := s.threads.GetStatus(taskID); status != StatusRunning {
+		res := managed.Wait()
+		if res.Error != nil {
+			return fmt.Sprintf("Task already stopped (error: %v)", res.Error)
+		}
+		return "Task already stopped (done). Use check_task to read its result."
+	}
+
+	s.threads.Cancel(taskID)
+
+	select {
+	case <-managed.done:
+		return fmt.Sprintf("Task %s stopped (agent=%s).", taskID, managed.Agent)
+	case <-time.After(stopTaskGrace):
+		return fmt.Sprintf("Stop requested for task %s (agent=%s); it is still shutting down.", taskID, managed.Agent)
+	case <-ctx.Done():
+		return fmt.Sprintf("Stop requested for task %s (agent=%s).", taskID, managed.Agent)
+	}
 }
