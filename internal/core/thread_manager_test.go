@@ -20,7 +20,12 @@ import (
 func startLLMServer(t *testing.T, text string) string {
 	t.Helper()
 
-	sockPath := filepath.Join(t.TempDir(), "test.llm.sock")
+	// Short path: unix sockets cap at ~104 bytes on macOS, and t.TempDir()
+	// paths (which embed the test name) can exceed that.
+	short, err := os.MkdirTemp("", "s")
+	if err != nil { t.Fatal(err) }
+	t.Cleanup(func() { os.RemoveAll(short) })
+	sockPath := filepath.Join(short, "test.llm.sock")
 
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {

@@ -14,7 +14,14 @@ import (
 // returns the socket path plus the server for shutdown.
 func startUnixHTTPServer(t *testing.T, handler http.HandlerFunc) (string, *http.Server) {
 	t.Helper()
-	sockPath := filepath.Join(t.TempDir(), "test.sock")
+	// Short path: unix sockets cap at ~104 bytes on macOS, and t.TempDir()
+	// paths (which embed the test name) can exceed that.
+	short, err := os.MkdirTemp("", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(short) })
+	sockPath := filepath.Join(short, "test.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatal(err)

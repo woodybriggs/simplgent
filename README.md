@@ -430,7 +430,7 @@ should be told how to read the summary: see `agents/explorer.md`. Rounds that ca
 When the model streams its reasoning (`reasoning_content` or `reasoning` in
 the chat-completions delta, as llama.cpp, DeepSeek and most OpenAI-compatible
 servers do), the TUI shows it live as a dimmed "thinking" block above the
-answer. Once the answer starts, the block folds to one line; `ctrl+t` expands
+answer. Once the answer starts, the block folds to one line; `ctrl+o` expands
 or folds all of them. Thinking is display-only: it is never stored in the
 thread or sent back to the model.
 
@@ -641,6 +641,30 @@ responses. The framework tracks `prompt_tokens` and `completion_tokens` per
 iteration and exposes them to Lua scripts via `thread_meta`.
 
 ---
+
+## TUI Keyboard
+
+`simplgent-tui` key bindings (also shown live in the footer):
+
+| Key | Action |
+|-----|--------|
+| `tab` | Cycle focus: input → threads → plan |
+| `enter` | Send message, or open the selected thread/task |
+| `esc` | Stop the running turn |
+| `↑` `↓` | Move the selection (plan tasks, threads) |
+| `pgup` `pgdn` | Scroll the transcript |
+| `ctrl+p` | Toggle the plan/task sidebar panel |
+| `ctrl+r` | Resume a previous thread |
+| `ctrl+n` | New thread |
+| `ctrl+o` | Toggle the thinking block |
+| `ctrl+l` | Clear the transcript |
+| `ctrl+c` | Quit |
+
+The plan panel renders the root thread's task board — fed by whole-board
+`plan_update` snapshot events — with status glyphs, a progress bar, and the
+running delegates below it. Selecting a task row and pressing `enter` opens
+that task's delegate thread; plans are refetched automatically when you switch
+threads or start a new one.
 
 ## Adding a New Agent
 

@@ -86,6 +86,10 @@ func (m *model) loadThread(threadID string) error {
 	m.threadID = threadID
 	m.err = nil
 	m.followTail = true
+	// Plans are keyed to the root thread; refetch for the newly viewed one.
+	m.plan, m.planTasks, m.planSrc = nil, nil, ""
+	m.refreshPlan()
+	m.rebuildRows()
 	m.updateViewportContent()
 	return nil
 }
@@ -98,6 +102,8 @@ func (m *model) newThread() {
 	m.turns, m.toolCalls = 0, 0
 	m.err = nil
 	m.followTail = true
+	m.plan, m.planTasks, m.planSrc = nil, nil, ""
+	m.rebuildRows()
 	m.updateViewportContent()
 }
 

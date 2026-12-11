@@ -17,8 +17,8 @@ func forwardUntilDone(ctx context.Context, mt *ManagedThread, emit func(StreamEv
 			if !ok {
 				return true
 			}
-			if forwardChildEvent(event) {
-				emit(event)
+			if fwd, ok := forwardChildEvent(event); ok {
+				emit(fwd)
 			}
 		}
 	}
@@ -65,10 +65,16 @@ func (s *System) storeCanceledToolResult(threadID, toolCallID string, emit func(
 // the user see the answer twice (child text, then the parent's summary).
 // The child's done/error/agent_swap events would also end or relabel the
 // parent's turn early; a child error reaches the parent in its tool result.
-func forwardChildEvent(event StreamEvent) bool {
+// plan_update is relayed so a delegate's `plan update` refreshes the owning
+// root's sidebar snapshot; it is re-stamped onto the root thread below,
+// since plans are keyed by root (PLAN.md §5, phase-1 delta 3).
+func forwardChildEvent(event StreamEvent) (StreamEvent, bool) {
 	switch event.Type {
 	case "tool_call", "tool_result", "approval_request":
-		return true
+		return event, true
+	case "plan_update":
+		event.ThreadID = rootThreadID(event.ThreadID)
+		return event, true
 	}
-	return false
+	return event, false
 }

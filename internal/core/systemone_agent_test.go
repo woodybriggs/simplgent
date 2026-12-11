@@ -18,7 +18,14 @@ import (
 // with responseBody and captures the request body into gotBody.
 func startSystemOneServer(t *testing.T, responseBody string, gotBody *map[string]any) string {
 	t.Helper()
-	sockPath := filepath.Join(t.TempDir(), "systemone.sock")
+	// Short path: unix sockets cap at ~104 bytes on macOS, and t.TempDir()
+	// paths (which embed the test name) can exceed that.
+	short, err := os.MkdirTemp("", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(short) })
+	sockPath := filepath.Join(short, "systemone.sock")
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("failed to create unix socket: %v", err)

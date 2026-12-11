@@ -21,6 +21,30 @@ type ManagedThread = core.ManagedThread
 // ThreadResult holds the outcome of a managed thread.
 type ThreadResult = core.ThreadResult
 
+// Plan is a durable task board owned by a root thread.
+type Plan = core.Plan
+
+// Task is one flat entry in a Plan.
+type Task = core.Task
+
+// Task statuses (single source of truth: core.TaskStatuses).
+const (
+	TaskPending    = core.TaskPending
+	TaskInProgress = core.TaskInProgress
+	TaskBlocked    = core.TaskBlocked
+	TaskDone       = core.TaskDone
+	TaskFailed     = core.TaskFailed
+	TaskCancelled  = core.TaskCancelled
+)
+
+// GetPlan returns the most recent plan owned by rootThreadID (nil when none).
+func GetPlan(s *System, rootThreadID string) (*Plan, error) { return s.GetPlan(rootThreadID) }
+
+// RootThreadID maps any thread ID to its root thread: child IDs are
+// "<parent>.<child>", so the root is the prefix before the first dot.
+// Plans are keyed to the root; frontends viewing a child must resolve it.
+func RootThreadID(threadID string) string { return core.RootThreadID(threadID) }
+
 // ThreadStatus represents the state of a managed thread.
 type ThreadStatus = core.ThreadStatus
 

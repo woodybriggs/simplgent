@@ -33,3 +33,22 @@ func summarizeArgs(args map[string]any) string {
 	}
 	return strings.Join(parts, ", ")
 }
+
+// rootThreadID maps any thread ID to its root thread. Child threads are
+// created via store.ChildThreadID(parent) → "<parent>.<child>", so the root
+// is the prefix before the first dot; a thread without a dot is a root.
+// Used to scope plan ownership and to re-stamp child-originated plan_update
+// events onto the root thread (PLAN.md: rootThreadID resolvable at emit time).
+func rootThreadID(threadID string) string {
+	if i := strings.Index(threadID, "."); i >= 0 {
+		return threadID[:i]
+	}
+	return threadID
+}
+
+// RootThreadID is the exported form of rootThreadID for frontends that must
+// scope a plan fetch to the owning root (e.g. the TUI viewing a child
+// thread). Same rule, one source of truth: prefix before the first dot.
+func RootThreadID(threadID string) string {
+	return rootThreadID(threadID)
+}

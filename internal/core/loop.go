@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -59,7 +60,7 @@ type swapInfo struct {
 
 // StreamEvent is emitted by HandleMessage for each meaningful occurrence.
 type StreamEvent struct {
-	Type string `json:"type"` // text, thinking, tool_call, tool_result, approval_request, done, error, canceled, agent_swap
+	Type string `json:"type"` // text, thinking, tool_call, tool_result, approval_request, plan_update, turn_end, done, error, canceled, agent_swap
 
 	Content    string `json:"content,omitempty"`
 	ToolCallID string `json:"tool_call_id,omitempty"`
@@ -85,6 +86,9 @@ type System struct {
 	lua                 markdown.LuaRunner
 	logWriter           io.Writer
 	threads             *ThreadManager
+	queuedMu            sync.Mutex          // guards queued
+	queued              map[string][]string // root thread → user messages queued while its turn runs (lossless inbox)
+	boards              *TaskBoard // durable per-root plan/task boards (nil = feature off)
 	taskClassifier      *taskClassifier // system:1 agent driving auto-compaction (nil = disabled)
 	compactionThreshold float64         // fraction of context window to trigger compaction hints (default 0.20)
 }
@@ -181,6 +185,7 @@ func NewSystem(baseDir string, storeDir string, logWriter io.Writer) (*System, e
 		return nil, fmt.Errorf("initializing store: %w", err)
 	}
 	s.store = st
+	s.boards = NewTaskBoard(storeDir)
 	s.threads = NewThreadManager(s)
 
 	if err := s.scanTools(); err != nil {
@@ -206,6 +211,10 @@ func NewSystem(baseDir string, storeDir string, logWriter io.Writer) (*System, e
 			return fmt.Sprintf("Reloaded %d agents and %d tools", len(s.agents), s.tools.Count()), nil
 		},
 	})
+
+	// The `plan` tool registers inside scanTools (like reload) so it
+	// survives tool reloads; the tool dispatch binds the calling thread
+	// before each run — see registerPlanTool and execPlan below.
 
 	s.logMsg("[STARTUP] discovered %d agents:", len(s.agents))
 	for name, file := range s.agents {
@@ -274,6 +283,10 @@ func (s *System) scanTools() error {
 		},
 	})
 
+	// Register the `plan` tool (registered in code, not tools/*.md: its
+	// execution is thread-bound — see registerPlanTool/execPlan).
+	s.registerPlanTool()
+
 	// Inject dynamic agent name enums into task and swap tools.
 	agentNames := s.AgentNames()
 	taskTools := []string{
@@ -292,6 +305,295 @@ func (s *System) scanTools() error {
 	}
 
 	return nil
+}
+
+// registerPlanTool installs the `plan` workhorse tool (PLAN.md §3). It is
+// registered in code — not tools/*.md — because its execution is
+// thread-scoped: the tool dispatch binds the calling thread before every
+// run (see the default case of the dispatch loop) and execPlan resolves
+// the root's board from it. Called from scanTools so the tool survives a
+// reload.
+func (s *System) registerPlanTool() {
+	s.tools.Register(&tools.Tool{
+		Name: "plan",
+		Description: "Durable task plan board for long-horizon work (survives compaction and restarts). " +
+			"One tool, five actions: create a plan from an ordered task list, show the current plan as a " +
+			"compact per-task table, list plans on this board, update a task's status/title/result_summary " +
+			"or append a new task, and atomically claim a pending task for yourself. All calls operate on " +
+			"the board owned by this thread's root.",
+		Args:       planArgDefs(),
+		UsageGuide: planUsageGuide,
+		Execute: func(map[string]any) (string, error) {
+			// The dispatch binds the calling thread (board scope) before
+			// running plan; a direct registry call has no thread context.
+			return "", fmt.Errorf("plan: no calling thread context (must be invoked through the agent loop)")
+		},
+	})
+}
+
+// planArgDefs is the argument schema for the `plan` tool. Field names are
+// part of the contract with the LLM — descriptions are explicit so it
+// never has to guess (PLAN.md §3).
+func planArgDefs() map[string]markdown.ArgDef {
+	return map[string]markdown.ArgDef{
+		"action": {Type: "string", Description: "Which operation to perform.", Enum: []string{"create", "show", "list", "update", "claim"}, Required: true},
+		"title": {Type: "string", Description: "create: plan title (required for create). " +
+			"update: new title for the task named by task_id."},
+		"tasks": {Type: "array", Description: "create: optional ordered list of task descriptions to add " +
+			"to the new plan (JSON array of strings, e.g. [design, build, test])."},
+		"plan_id": {Type: "string", Description: "show/update: which plan to target; defaults to the most " +
+			"recent plan on this board."},
+		"task_id": {Type: "string", Description: "update/claim: ID of the task to mutate or claim. update " +
+			"requires task_id unless add_task is set; claim without task_id takes the next pending task."},
+		"status": {Type: "string", Description: "update: new status for the task named by task_id.",
+			Enum: TaskStatuses},
+		"result_summary": {Type: "string", Description: "update: outcome note stored on the task (e.g. what " +
+			"a delegate finished). May be set alone; the status then stays unchanged."},
+		"add_task": {Type: "string", Description: "update: append a new pending task with this description " +
+			"to the plan instead of mutating an existing task."},
+	}
+}
+
+// planUsageGuide is injected into agent prompts that list `plan` in their
+// tools frontmatter; the tool schema above is always sent regardless.
+const planUsageGuide = `## plan
+
+Durable task board — mutations persist to <root>.tasks.json and broadcast a
+plan_update event, so progress survives compaction, restarts, and thread
+cleanup. Every call resolves to the board of your root thread (children
+read and mutate their root's plan).
+
+- ` + "`create`" + ` — make a plan: ` + "`title`" + ` (required) + optional ` + "`tasks`" + ` (ordered list of
+  descriptions). Returns the plan ID and a snapshot.
+- ` + "`show`" + ` — compact snapshot of the current plan: one line per task with
+  status. Optional ` + "`plan_id`" + `; defaults to the most recent plan.
+- ` + "`list`" + ` — all plans on this board (id, status, title).
+- ` + "`update`" + ` — give ` + "`task_id`" + ` plus at least one of ` + "`status`" + ` / ` + "`title`" + ` / ` + "`result_summary`" + `,
+  or give ` + "`add_task`" + ` (a description) to append a new task instead.
+- ` + "`claim`" + ` — atomically move a task pending → in_progress and set the
+  assignee to you. Optional ` + "`task_id`" + `; without it, claims the first pending
+  task. Parallel delegates cannot double-claim the same task.
+
+Task statuses: pending, in_progress, blocked, done, failed, cancelled.
+`
+
+// execPlan implements the `plan` tool actions (PLAN.md §3). threadID is
+// bound by the tool dispatch; every action resolves its board through
+// rootThreadID(threadID), which scopes children to their root's plans.
+// Failures return an error so the dispatch reports "Error: ..." to the LLM
+// and skips the plan_update emission.
+func (s *System) execPlan(threadID string, args map[string]any) (string, error) {
+	if s.boards == nil {
+		return "", fmt.Errorf("plan board not available")
+	}
+	action, _ := args["action"].(string)
+	root := rootThreadID(threadID)
+	switch action {
+	case "create":
+		return s.planCreate(root, args)
+	case "show":
+		return s.planShow(root, args)
+	case "list":
+		return s.planList(root)
+	case "update":
+		return s.planUpdate(root, args)
+	case "claim":
+		return s.planClaim(root, threadID, args)
+	case "":
+		return "", fmt.Errorf(`plan: missing required argument "action" (create|show|list|update|claim)`)
+	default:
+		return "", fmt.Errorf("plan: unknown action %q (valid: create|show|list|update|claim)", action)
+	}
+}
+
+// planCreate creates a plan (required title) and appends the optional
+// ordered task list, returning the plan ID and its snapshot.
+func (s *System) planCreate(root string, args map[string]any) (string, error) {
+	title, _ := args["title"].(string)
+	if strings.TrimSpace(title) == "" {
+		return "", fmt.Errorf(`plan create: missing required argument "title"`)
+	}
+	taskTitles, err := planStringList(args["tasks"], "tasks")
+	if err != nil {
+		return "", fmt.Errorf("plan create: %w", err)
+	}
+	plan, err := s.boards.CreatePlan(root, title)
+	if err != nil {
+		return "", err
+	}
+	for _, t := range taskTitles {
+		if _, err := s.boards.AddTask(root, plan.ID, t); err != nil {
+			return "", fmt.Errorf("plan create: adding task %q: %w", t, err)
+		}
+	}
+	snap, err := s.boards.SnapshotPlan(root, plan.ID)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Created plan %s (%q) with %d task(s).\n%s", plan.ID, plan.Title, len(taskTitles), snap), nil
+}
+
+// planShow returns the snapshot JSON for the selected plan (plan_id, or
+// the most recent plan). No plan yet is a friendly message, not an error.
+func (s *System) planShow(root string, args map[string]any) (string, error) {
+	planID, _ := args["plan_id"].(string)
+	if planID == "" {
+		plan, err := s.boards.GetPlan(root)
+		if err != nil {
+			return "", err
+		}
+		if plan == nil {
+			return "No plan yet — use plan create to start one.", nil
+		}
+		planID = plan.ID
+	}
+	snap, err := s.boards.SnapshotPlan(root, planID)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("plan show: unknown plan_id %q", planID)
+		}
+		return "", err
+	}
+	return snap, nil
+}
+
+// planList lists every plan on the root's board.
+func (s *System) planList(root string) (string, error) {
+	plans, err := s.boards.ListPlans(root)
+	if err != nil {
+		return "", err
+	}
+	if len(plans) == 0 {
+		return "No plans on this board.", nil
+	}
+	var sb strings.Builder
+	for _, p := range plans {
+		fmt.Fprintf(&sb, "- %s  status=%s  %q\n", p.ID, p.Status, p.Title)
+	}
+	return strings.TrimSpace(sb.String()), nil
+}
+
+// planUpdate mutates a task (status, title, and/or result_summary) or
+// appends a new one via add_task.
+func (s *System) planUpdate(root string, args map[string]any) (string, error) {
+	// Append mode: add_task adds a new pending task to the plan.
+	if addTask, _ := args["add_task"].(string); strings.TrimSpace(addTask) != "" {
+		planID, _ := args["plan_id"].(string)
+		if planID == "" {
+			plan, err := s.boards.GetPlan(root)
+			if err != nil {
+				return "", err
+			}
+			if plan == nil {
+				return "", fmt.Errorf("plan update: no plan exists yet — run plan create first")
+			}
+			planID = plan.ID
+		}
+		task, err := s.boards.AddTask(root, planID, addTask)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return "", fmt.Errorf("plan update: unknown plan_id %q", planID)
+			}
+			return "", err
+		}
+		return fmt.Sprintf("Added task %s to plan %s (status=%s): %q", task.ID, planID, task.Status, task.Title), nil
+	}
+
+	taskID, _ := args["task_id"].(string)
+	if taskID == "" {
+		return "", fmt.Errorf(`plan update: provide "task_id" (mutate a task) or "add_task" (append a new task)`)
+	}
+	status, _ := args["status"].(string)
+	title, _ := args["title"].(string)
+	result, _ := args["result_summary"].(string)
+	if status == "" && title == "" && result == "" {
+		return "", fmt.Errorf(`plan update: nothing to change — provide at least one of "status", "title", "result_summary"`)
+	}
+	if status != "" && !isTaskStatus(status) {
+		return "", fmt.Errorf("plan update: invalid status %q (valid: %s)", status, strings.Join(TaskStatuses, ", "))
+	}
+	if status != "" || result != "" {
+		if err := s.boards.UpdateTaskStatus(root, taskID, status, result); err != nil {
+			return "", planTaskErr("update", taskID, err)
+		}
+	}
+	if title != "" {
+		if err := s.boards.UpdateTaskTitle(root, taskID, title); err != nil {
+			return "", planTaskErr("update", taskID, err)
+		}
+	}
+	task, err := s.boards.GetTask(root, taskID)
+	if err != nil {
+		return "", planTaskErr("update", taskID, err)
+	}
+	raw, err := json.Marshal(task)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Updated task %s: %s", taskID, raw), nil
+}
+
+// planClaim atomically claims a pending task for threadID (the calling
+// thread): pending → in_progress + assignee (PLAN.md §3).
+func (s *System) planClaim(root, threadID string, args map[string]any) (string, error) {
+	taskID, _ := args["task_id"].(string)
+	task, err := s.boards.ClaimTask(root, taskID, threadID)
+	if err != nil {
+		switch {
+		case os.IsNotExist(err):
+			return "", fmt.Errorf("plan claim: unknown task_id %q", taskID)
+		case err == ErrNotClaimable:
+			if taskID == "" {
+				return "", fmt.Errorf("plan claim: no pending task to claim")
+			}
+			return "", fmt.Errorf("plan claim: task %s is not pending (only pending tasks can be claimed)", taskID)
+		default:
+			return "", err
+		}
+	}
+	return fmt.Sprintf("Claimed task %s (status=%s, assignee=%s): %q",
+		task.ID, task.Status, task.AssigneeThreadID, task.Title), nil
+}
+
+// planStringList normalizes a JSON array-of-strings tool argument; a
+// missing (nil) value yields an empty list.
+func planStringList(v any, name string) ([]string, error) {
+	switch t := v.(type) {
+	case nil:
+		return nil, nil
+	case []string:
+		return t, nil
+	case []any:
+		out := make([]string, 0, len(t))
+		for i, e := range t {
+			s, ok := e.(string)
+			if !ok {
+				return nil, fmt.Errorf("%s[%d] must be a string", name, i)
+			}
+			out = append(out, s)
+		}
+		return out, nil
+	default:
+		return nil, fmt.Errorf("%s must be a list of strings", name)
+	}
+}
+
+// planTaskErr translates board not-found errors into actionable messages.
+func planTaskErr(action, taskID string, err error) error {
+	if os.IsNotExist(err) {
+		return fmt.Errorf("plan %s: unknown task_id %q", action, taskID)
+	}
+	return err
+}
+
+// isTaskStatus reports whether status is one of TaskStatuses.
+func isTaskStatus(status string) bool {
+	for _, valid := range TaskStatuses {
+		if status == valid {
+			return true
+		}
+	}
+	return false
 }
 
 // scanAgents reloads all agents from the agents/ directory.
@@ -653,6 +955,53 @@ func (s *System) HandleMessageWithContext(ctx context.Context, userMessage strin
 	return events, threadID
 }
 
+// QueueMessage records a user message for a thread whose turn is already
+// running. The inbox is lossless (messages wait in FIFO order until the
+// thread's runLoop drains them). Keys are normalized to the root thread so
+// a view scoped to a child and the root's loop share one inbox.
+func (s *System) QueueMessage(threadID, text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	key := rootThreadID(threadID)
+	s.queuedMu.Lock()
+	defer s.queuedMu.Unlock()
+	if s.queued == nil {
+		s.queued = make(map[string][]string)
+	}
+	s.queued[key] = append(s.queued[key], text)
+}
+
+// DrainQueued removes every message queued for the thread and returns them
+// concatenated with "\n" ("" when the inbox is empty), mirroring
+// ThreadManager.DrainNotifications: drain-all + clear. The join lives here
+// so every consumer folds queued messages identically.
+func (s *System) DrainQueued(threadID string) string {
+	key := rootThreadID(threadID)
+	s.queuedMu.Lock()
+	defer s.queuedMu.Unlock()
+	msgs := s.queued[key]
+	delete(s.queued, key)
+	return strings.Join(msgs, "\n")
+}
+
+// injectQueued drains the thread's inbox into the running conversation as a
+// single role:"user" message, persisting it for replay. ok is false when
+// nothing was queued.
+func (s *System) injectQueued(threadID string, messages *[]llm.Message) bool {
+	joined := s.DrainQueued(threadID)
+	if joined == "" {
+		return false
+	}
+	s.logMsg("[AGENT] injecting queued user message (%d chars)", len(joined))
+	s.store.Append(threadID, store.StoredMessage{
+		Role:    "user",
+		Content: store.PartsFromUser(joined),
+	})
+	*messages = append(*messages, llm.Message{Role: "user", Content: joined})
+	return true
+}
+
 func (s *System) runLoop(ctx context.Context, userMessage string, threadID string, events chan<- StreamEvent, bus *ThreadBus, eventsActive *atomic.Bool, initialAgent ...string) (string, error) {
 	// emit sends an event only when eventsActive is nil (always active) or true.
 	emit := func(event StreamEvent) {
@@ -729,6 +1078,13 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			s.logMsg("[AGENT] injecting %d notification(s)", len(notifs))
 			messages = append(messages, llm.Message{Role: "user", Content: notifMsg})
 		}
+
+		// Inbox: messages the user queued while this thread was mid-turn
+		// fold in as one user message before the next request. Child loops
+		// (bus != nil) must not steal the root's inbox.
+		if isMainBus {
+			s.injectQueued(threadID, &messages)
+		}
 		agent, err := s.loadAgent(currentAgentName, &markdown.ThreadMeta{
 			PromptTokens: promptTokens,
 		})
@@ -745,7 +1101,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		// added, since some upstreams reject duplicate tool names.
 		var toolDefs []tools.ToolDefinition
 		seenTools := make(map[string]bool)
-		for _, builtin := range []string{"do_task", "delegate_task", "check_task", "await_task", "stop_task", "list_tasks", "compact_history", "swap_agent", "reload"} {
+		for _, builtin := range []string{"do_task", "delegate_task", "check_task", "await_task", "stop_task", "list_tasks", "compact_history", "swap_agent", "reload", "plan"} {
 			if !isMainBus && (builtin == "do_task" || builtin == "delegate_task" || builtin == "check_task" || builtin == "await_task" || builtin == "stop_task" || builtin == "list_tasks" || builtin == "compact_history") {
 				continue
 			}
@@ -945,6 +1301,16 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				default:
 					// nobody reading — result captured by ThreadManager
 				}
+			}
+
+			// Messages queued during the turn start the next response turn
+			// in this same loop: a second concurrent runLoop would race on
+			// store.Append. turn_end closes the current turn for the UI
+			// while streaming stays on; done is emitted only on real exit,
+			// so the TUI can safely restart from done (the loop is over).
+			if isMainBus && s.injectQueued(threadID, &messages) {
+				emit(StreamEvent{Type: "turn_end", ThreadID: threadID})
+				continue
 			}
 			emit(StreamEvent{Type: "done", ThreadID: threadID})
 			return content.String(), nil
@@ -1390,8 +1756,16 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					toolResult = denial
 					s.logMsg("[AGENT] <- %s denied: %s", tc.Function.Name, denial)
 				} else {
+					// `plan` is thread-scoped: its board belongs to the
+					// calling thread's root, which the registry Execute
+					// cannot see — bind the thread here (single dispatch
+					// call site for registry tools).
+					exec := tool.Execute
+					if tc.Function.Name == "plan" {
+						exec = func(a map[string]any) (string, error) { return s.execPlan(threadID, a) }
+					}
 					var ok bool
-					toolResult, execErr, ok = executeCancelable(ctx, tool.Execute, toolArgs)
+					toolResult, execErr, ok = executeCancelable(ctx, exec, toolArgs)
 					if !ok {
 						s.storeCanceledToolResult(threadID, tc.ID, emit)
 						return canceled()
@@ -1409,6 +1783,13 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					ToolCallID: tc.ID,
 					Result:     toolResult,
 				})
+
+				// plan_update: after a successful `plan` tool call, broadcast
+				// the whole-board snapshot (not a delta) so sidebars re-render
+				// without diffing (PLAN.md phase-1 delta 1).
+				if tc.Function.Name == "plan" && allowed && execErr == nil {
+					s.emitPlanUpdate(threadID, emit)
+				}
 
 				messages = append(messages, llm.Message{
 					Role:       "tool",

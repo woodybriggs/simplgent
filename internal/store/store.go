@@ -342,6 +342,11 @@ func ChildThreadID(parentID string) string {
 	return parentID + "." + newUUID()
 }
 
+// NewID returns a random UUID suitable for plan/task identifiers.
+func NewID() string {
+	return newUUID()
+}
+
 func newUUID() string {
 	b := make([]byte, 16)
 	rand.Read(b)
