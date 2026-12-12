@@ -432,3 +432,45 @@ func TestDelegatedTaskNoEvents(t *testing.T) {
 		t.Fatalf("expected 0 events for delegated task, got %d", count)
 	}
 }
+
+// TestNotifyWiresAssignedTaskOutcome verifies PLAN.md:164: a spawned
+// thread's completion outcome lands in the plan task assigned to
+// it, and a completion with no assigned task changes nothing.
+func TestNotifyWiresAssignedTaskOutcome(t *testing.T) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no model call expected", http.StatusInternalServerError)
+	}
+	s := newCancelTestSystem(t, handler, nil)
+
+	root := s.store.NewThread()
+	if _, err := s.execPlan(root, map[string]any{
+		"action": "create", "title": "plan", "tasks": []any{"wire the outcome"},
+	}); err != nil {
+		t.Fatalf("plan create: %v", err)
+	}
+	_, tasks := parsePlanSnapshot(t, mustBoardSnapshot(t, s, root))
+	if len(tasks) != 1 {
+		t.Fatalf("want 1 task, got %d", len(tasks))
+	}
+	taskID := tasks[0].ID
+	if _, err := s.execPlan(root+".child1", map[string]any{
+		"action": "claim", "task_id": taskID,
+	}); err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+
+	// Child fails: the board records failure + summary for its task.
+	s.threads.notify(root, root+".child1", "coder", TaskFailed, "failed: boom")
+
+	_, tasks = parsePlanSnapshot(t, mustBoardSnapshot(t, s, root))
+	if got := tasks[0]; got.Status != TaskFailed || got.ResultSummary != "failed: boom" {
+		t.Fatalf("outcome not wired: %+v", got)
+	}
+
+	// A completion with no assigned task is a silent no-op.
+	s.threads.notify(root, root+".other", "coder", TaskDone, "done")
+	_, tasks = parsePlanSnapshot(t, mustBoardSnapshot(t, s, root))
+	if got := tasks[0]; got.Status != TaskFailed || got.ResultSummary != "failed: boom" {
+		t.Fatalf("unrelated completion mutated task: %+v", got)
+	}
+}

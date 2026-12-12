@@ -162,7 +162,7 @@ func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string, emitE
 			mt.Status = StatusStopped
 			mt.result = ThreadResult{Error: panicked}
 			tm.mu.Unlock()
-			tm.notify(parentID, threadID, agentName, fmt.Sprintf("failed: %v", panicked))
+			tm.notify(parentID, threadID, agentName, "failed", fmt.Sprintf("failed: %v", panicked))
 		}()
 
 		content, err := tm.system.runLoop(ctx, task, threadID, events, &mt.eventsActive, entryNew, agentName)
@@ -179,13 +179,13 @@ func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string, emitE
 		mt.Status = StatusStopped
 		if ctx.Err() != nil {
 			mt.result = ThreadResult{Error: ctx.Err()}
-			tm.notify(parentID, threadID, agentName, "canceled")
+			tm.notify(parentID, threadID, agentName, "cancelled", "canceled")
 		} else if err != nil {
 			mt.result = ThreadResult{Error: err}
-			tm.notify(parentID, threadID, agentName, fmt.Sprintf("failed: %v", err))
+			tm.notify(parentID, threadID, agentName, "failed", fmt.Sprintf("failed: %v", err))
 		} else {
 			mt.result = ThreadResult{Content: content}
-			tm.notify(parentID, threadID, agentName, truncate(content, 200))
+			tm.notify(parentID, threadID, agentName, "done", truncate(content, 200))
 		}
 	}()
 
@@ -361,10 +361,14 @@ func (tm *ThreadManager) Cleanup(keepMost int) {
 	}
 }
 
-// notify records a completion notification on the parent's per-thread
-// EventLog (design §4.4: notifications are written root-keyed, lossless —
-// no cap, no drop-on-full like the old global channel).
-func (tm *ThreadManager) notify(parentID, threadID, agent string, message string) {
+// notify records a completion outcome for a spawned thread: any
+// TaskBoard task assigned to it is updated with status + message
+// (PLAN.md:164 — the board sync runs even when there is no parent to
+// notify), and the parent's per-thread EventLog gets a notification
+// (design §4.4: notifications are written root-keyed, lossless — no
+// cap, no drop-on-full like the old global channel).
+func (tm *ThreadManager) notify(parentID, threadID, agent, status, message string) {
+	tm.syncAssignedTask(threadID, status, message)
 	if parentID == "" {
 		return // root threads have no parent to notify
 	}
@@ -377,6 +381,29 @@ func (tm *ThreadManager) notify(parentID, threadID, agent string, message string
 			Message:  message,
 		},
 	})
+}
+
+// syncAssignedTask stamps a thread's completion onto its root's plan
+// board via plan.lua's "outcome" action (status + result_summary on
+// every task assigned to this thread). Best-effort by design: a
+// boardless root or an unassigned thread is a plain "0", and a failed
+// write is logged and never breaks the completion notification — the
+// inbox event is the primary signal and the TUI reconciles the board
+// on its next poll.
+func (tm *ThreadManager) syncAssignedTask(threadID, status, message string) {
+	root := rootThreadID(threadID)
+	updatedStr, err := tm.system.runPlan(root, threadID, map[string]any{
+		"action":  "outcome",
+		"status":  status,
+		"summary": message,
+	})
+	if err != nil {
+		tm.system.logMsg("[THREAD] plan outcome sync for %s failed: %v", shortID(threadID), err)
+		return
+	}
+	if updatedStr != "0" {
+		tm.system.logMsg("[THREAD] plan: %s assigned task(s) -> %s (%s)", updatedStr, status, shortID(threadID))
+	}
 }
 
 // DrainNotifications removes and returns every pending notification for

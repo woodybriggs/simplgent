@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"simplgent/internal/kv"
 	"simplgent/internal/luasbox"
 	"simplgent/internal/markdown"
 )
@@ -20,7 +21,9 @@ type Tool struct {
 	Args        map[string]markdown.ArgDef
 	UsageGuide  string
 	Execute     func(args map[string]any) (string, error)
-	Gatekeeper  Gatekeeper // optional: gates execution before running
+	Gatekeeper  Gatekeeper            // optional: gates execution before running
+	KV          *kv.Store             // optional: bound into Lua tool sandboxes (require("kv"))
+	Sidebar     luasbox.SidebarSetter // optional: bound into Lua tool sandboxes (require("sidebar"))
 }
 
 // ToolDefinition is the OpenAI-compatible tool schema sent to the LLM.
@@ -129,7 +132,14 @@ func (r *Registry) LoadFromMarkdown(path string) error {
 		}
 		policy := fm.Policy
 		tool.Execute = func(args map[string]any) (string, error) {
-			sb := luasbox.NewSandbox(policy, nil)
+			var opts []luasbox.Option
+			if tool.KV != nil {
+				opts = append(opts, luasbox.WithKV(tool.KV))
+			}
+			if tool.Sidebar != nil {
+				opts = append(opts, luasbox.WithSidebar(tool.Sidebar))
+			}
+			sb := luasbox.NewSandbox(policy, nil, opts...)
 			defer sb.Close()
 			return sb.Execute(scriptPath, args)
 		}

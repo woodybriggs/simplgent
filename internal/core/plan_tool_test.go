@@ -54,7 +54,7 @@ func TestPlanToolCreateUpdateShowRoundTrip(t *testing.T) {
 		t.Fatalf("create output unhelpful: %s", out)
 	}
 
-	plan, err := s.boards.GetPlan(root)
+	plan, err := s.GetPlan(root)
 	if err != nil || plan == nil {
 		t.Fatalf("GetPlan after create: %+v, %v", plan, err)
 	}
@@ -315,7 +315,7 @@ func TestPlanUpdateNotEmittedOnUnknownAction(t *testing.T) {
 // mustBoardSnapshot is a small helper to fetch the raw board snapshot.
 func mustBoardSnapshot(t *testing.T, s *System, root string) string {
 	t.Helper()
-	snap, err := s.boards.Snapshot(root)
+	snap, err := s.GetPlanSnapshot(root)
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}

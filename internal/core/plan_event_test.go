@@ -24,8 +24,8 @@ func TestPlanUpdateAfterSuccessfulPlanCall(t *testing.T) {
 	}, nil)
 
 	root := s.store.NewThread()
-	if _, err := s.boards.CreatePlan(root, "Test plan"); err != nil {
-		t.Fatalf("CreatePlan: %v", err)
+	if _, err := s.execPlan(root, map[string]any{"action": "create", "title": "Test plan"}); err != nil {
+		t.Fatalf("plan create: %v", err)
 	}
 
 	events, _ := s.HandleMessage("hi", root)
@@ -73,10 +73,10 @@ func TestPlanUpdateNotEmittedOnFailedTool(t *testing.T) {
 		}
 		sse(w, "[DONE]")
 	}, nil)
-	// Force failure: nil boards makes emitPlanUpdate a no-op, but we want the
-	// tool itself to fail — point the board at an unreadable dir instead.
-	s.boards = NewTaskBoard("/dev/null/impossible")
-	s.boards.dir = "/dev/null/impossible"
+	// Force failure: without a kv store the plan tool itself errors while
+	// reading its board, so execErr != nil and plan_update must not fire
+	// (emitPlanUpdate would only log its own snapshot failure).
+	s.kv = nil
 
 	root := s.store.NewThread()
 	events, _ := s.HandleMessage("hi", root)

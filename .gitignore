@@ -8,6 +8,10 @@
 # Build output (make build → bin/, plus stray root-level binaries).
 bin/
 run-tool
+# Anchored: these are root-level build outputs only. Unanchored they
+# also match cmd/cli/ and cmd/simplgent-tui/, hiding new files there.
+/cli
+/simplgent-tui
 
 # Logs and thread-store conversation histories. The *.tasks.json plan
 # boards alongside them stay committable (nothing under threads/ is

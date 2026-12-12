@@ -80,14 +80,15 @@ func (s *System) storeCanceledToolResult(threadID, toolCallID string, emit func(
 // the user see the answer twice (child text, then the parent's summary).
 // The child's done/error/agent_swap events would also end or relabel the
 // parent's turn early; a child error reaches the parent in its tool result.
-// plan_update is relayed so a delegate's `plan update` refreshes the owning
-// root's sidebar snapshot; it is re-stamped onto the root thread below,
-// since plans are keyed by root (PLAN.md §5, phase-1 delta 3).
+// plan_update and sidebar_update are relayed so a delegate's mutations
+// refresh the owning root's sidebar; both are re-stamped onto the root
+// thread below, since plans and sidebar sections are keyed by root
+// (PLAN.md §5, phase-1 delta 3; plan 2445e040).
 func forwardChildEvent(event StreamEvent) (StreamEvent, bool) {
 	switch event.Type {
 	case "tool_call", "tool_result", "approval_request":
 		return event, true
-	case "plan_update":
+	case "plan_update", "sidebar_update":
 		event.ThreadID = rootThreadID(event.ThreadID)
 		return event, true
 	}

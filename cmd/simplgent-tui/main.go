@@ -236,11 +236,6 @@ type message struct {
 	renderedW   int
 }
 
-type taskEntry struct {
-	id    string
-	agent string
-}
-
 type logBuffer struct {
 	mu      sync.Mutex
 	builder strings.Builder
@@ -281,14 +276,14 @@ type model struct {
 	showThinking bool // ctrl+o: expand finished thinking instead of folding it
 
 	focus        focusArea
-	tasks        []taskEntry // running delegates (sidebar bottom section)
-	planRows     []planRow   // flattened selectable rows: plan tasks + delegates
-	sidebarSelID string      // selection anchor; stable across poll rebuilds
+	sidebarSelID string // selection anchor for delegate rows; stable across rebuilds
 
-	plan      *simplgent.Plan  // active plan for the viewed root, nil = none
-	planTasks []simplgent.Task // its tasks, board order
-	planSrc   string           // last applied snapshot; dirty guard for the poll
-	planShown bool             // ctrl+p: show the plan section when a plan exists
+	// sidebar is the whole-panel state: markdown sections pushed by tools
+	// plus the derived delegates list, applied from sidebar_update events
+	// and the 400ms poll reconcile. sidebarSrc is the last applied raw
+	// payload — the dirty guard (plan 2445e040).
+	sidebar    sidebarSnapshot
+	sidebarSrc string
 
 	cancel context.CancelFunc // stops the running turn; nil when idle
 
@@ -330,7 +325,6 @@ func initialModel() *model {
 		logs:       lb,
 		focus:      focusInput,
 		followTail: true,
-		planShown:  true,
 	}
 }
 
@@ -412,6 +406,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, tea.Batch(cmds...)
 		case tea.KeyCtrlC:
+			m.system.Close()
 			return m, tea.Quit
 		case tea.KeyCtrlO:
 			m.showThinking = !m.showThinking
@@ -422,32 +417,23 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.err = nil
 			m.updateViewportContent()
 			return m, nil
-		case tea.KeyCtrlP:
-			// Toggle the plan section of the sidebar and jump focus to it
-			// when showing it (PLAN.md interaction: sidebar *is* the plan).
-			m.planShown = !m.planShown
-			if m.planShown && m.width >= 90 {
-				m.focus = focusSidebar
-				m.input.Blur()
-			} else if !m.planShown && m.focus == focusSidebar {
-				m.focus = focusInput
-				cmds = append(cmds, m.input.Focus())
-			}
-			m.rebuildRows()
-			return m, tea.Batch(cmds...)
 		case tea.KeyUp, tea.KeyDown:
-			if m.focus == focusSidebar && len(m.planRows) > 0 {
-				// ID-anchored movement: selIndex is -1 when the anchored row
-				// is gone (its delegate finished); the wrap below handles it.
-				i := m.selIndex()
+			if m.focus == focusSidebar {
+				rows := m.sidebarDelegates()
+				if len(rows) == 0 {
+					return m, nil
+				}
+				// ID-anchored: selIndex is -1 when the anchor row is gone
+				// (its delegate finished); the wrap below handles it.
+				i := m.selIndex(rows)
 				if msg.Type == tea.KeyUp {
 					if i--; i < 0 {
-						i = len(m.planRows) - 1
+						i = len(rows) - 1
 					}
-				} else if i++; i >= len(m.planRows) {
+				} else if i++; i >= len(rows) {
 					i = 0
 				}
-				m.sidebarSelID = m.planRows[i].id
+				m.sidebarSelID = rows[i].ID
 				return m, nil
 			}
 		case tea.KeyEnter:
@@ -484,15 +470,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.sendMessage(text)
 				return m, tick()
 			}
-			if m.focus == focusSidebar && len(m.planRows) > 0 {
-				i := m.selIndex()
+			if m.focus == focusSidebar {
+				rows := m.sidebarDelegates()
+				if len(rows) == 0 {
+					return m, nil
+				}
+				i := m.selIndex(rows)
 				if i < 0 {
 					i = 0
 				}
-				if row := m.planRows[i]; row.kind == rowDelegate {
-					m.switchToThread(row.id)
-				}
-				// Task rows: transcript jump / expansion lands in Phase 2.
+				m.switchToThread(rows[i].ID)
 				return m, nil
 			}
 		case tea.KeyEsc:
@@ -534,6 +521,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m *model) updatePicker(msg tea.KeyMsg) tea.Cmd {
 	switch msg.String() {
 	case "ctrl+c":
+		m.system.Close()
 		return tea.Quit
 	case "esc", "ctrl+r":
 		m.picking = false
@@ -608,11 +596,11 @@ func (m *model) handleEvent(ev simplgent.StreamEvent) {
 				break
 			}
 		}
-	case "plan_update":
-		// Whole-board snapshot keyed to the root thread: refresh the
-		// sidebar's plan section (PLAN.md step 4).
+	case "sidebar_update":
+		// Whole-sidebar snapshot keyed to the root thread: replaces the
+		// panel's sections and delegates (plan 2445e040).
 		if m.threadID != "" && simplgent.RootThreadID(m.threadID) == ev.ThreadID {
-			m.applyPlan(ev.Result)
+			m.applySidebar(ev.Result)
 		}
 	case "agent_swap":
 		m.agent = ev.Agent
@@ -697,66 +685,50 @@ func (m *model) observeBackgroundTurn() {
 	}
 }
 
-// refreshSidebar reconciles the sidebar: running delegates from the thread
-// manager plus the plan. plan_update events are the primary plan path; the
-// 400ms poll reconcile covers resume, dropped events, and child-originated
-// edits (PLAN.md §data flow).
+// refreshSidebar reconciles the sidebar from the whole-snapshot read path:
+// sidebar_update events are the primary path; the 400ms poll reconcile
+// covers resume, dropped events, and child-originated edits. The string
+// compare is the dirty guard (snapshots are small and GetSidebarSnapshot
+// is an in-memory read).
 func (m *model) refreshSidebar() {
-	threads := m.system.Threads().Active()
-	m.tasks = m.tasks[:0]
-	for _, t := range threads {
-		m.tasks = append(m.tasks, taskEntry{id: t.ID, agent: t.Agent})
-	}
-	m.refreshPlan()
-	m.rebuildRows()
-}
-
-// refreshPlan fetches the whole-board snapshot for the current thread's
-// root and applies it when it differs from the last one (string-compare
-// dirty guard in place of an mtime check: snapshots are small and
-// GetPlanSnapshot is an in-memory read).
-func (m *model) refreshPlan() {
 	if m.threadID == "" {
 		return
 	}
-	raw, err := m.system.GetPlanSnapshot(simplgent.RootThreadID(m.threadID))
-	if err != nil || raw == "" || raw == m.planSrc {
-		return
-	}
-	m.applyPlan(raw)
+	m.applySidebar(m.system.GetSidebarSnapshot(simplgent.RootThreadID(m.threadID)))
 }
 
-// applyPlan decodes a snapshot and rebuilds the sidebar rows. A malformed
-// payload keeps the last good state instead of blanking the sidebar.
-func (m *model) applyPlan(raw string) {
-	snap, err := parsePlanSnapshot(raw)
+// applySidebar decodes a snapshot payload and replaces the sidebar state.
+// "" is the empty sidebar; a malformed payload keeps the last good state
+// instead of blanking the panel.
+func (m *model) applySidebar(raw string) {
+	if raw == m.sidebarSrc {
+		return
+	}
+	snap, err := parseSidebarSnapshot(raw)
 	if err != nil {
 		return
 	}
-	m.planSrc = raw
-	m.plan = snap.Plan
-	m.planTasks = snap.Tasks
-	if m.plan == nil {
-		m.planTasks = nil
-	}
-	m.rebuildRows()
+	m.sidebarSrc = raw
+	m.sidebar = snap
 }
 
-// rebuildRows flattens the visible plan tasks and running delegates into
-// the selectable row list (the plan section toggles with ctrl+p).
-func (m *model) rebuildRows() {
-	var tasks []simplgent.Task
-	if m.planShown {
-		tasks = m.planTasks
+// sidebarDelegates returns the running delegates in snapshot order — the
+// rows that ↑↓ and enter act on while the sidebar has focus.
+func (m *model) sidebarDelegates() []sidebarDelegate {
+	rows := make([]sidebarDelegate, 0, len(m.sidebar.Delegates))
+	for _, d := range m.sidebar.Delegates {
+		if d.Status == string(simplgent.StatusRunning) {
+			rows = append(rows, d)
+		}
 	}
-	m.planRows = buildPlanRows(tasks, m.tasks)
+	return rows
 }
 
-// selIndex returns the position of the selected row, or -1 when the
-// anchored ID is not in the current rows (e.g. its delegate finished).
-func (m *model) selIndex() int {
-	for i, r := range m.planRows {
-		if r.id == m.sidebarSelID {
+// selIndex returns the position of the selected row in rows, or -1 when
+// the anchored ID is not there (e.g. its delegate finished).
+func (m *model) selIndex(rows []sidebarDelegate) int {
+	for i, d := range rows {
+		if d.ID == m.sidebarSelID {
 			return i
 		}
 	}
@@ -1076,7 +1048,7 @@ func (m *model) View() string {
 		enterDesc = "queue"
 	}
 	hints := []struct{ k, d string }{
-		{"tab", "focus"}, {"enter", enterDesc}, {"esc", escHint}, {"↑↓", "plan"}, {"^p", "toggle plan"}, {"pgup/pgdn", "scroll"}, {"^r", "resume"}, {"^n", "new"}, {"^o", "thinking"}, {"^l", "clear"}, {"^c", "quit"},
+		{"tab", "focus"}, {"enter", enterDesc}, {"esc", escHint}, {"↑↓", "sidebar"}, {"pgup/pgdn", "scroll"}, {"^r", "resume"}, {"^n", "new"}, {"^o", "thinking"}, {"^l", "clear"}, {"^c", "quit"},
 	}
 	var hp []string
 	for _, h := range hints {
@@ -1112,59 +1084,14 @@ func (m *model) renderBottom() string {
 func (m *model) renderSide(l layout) string {
 	innerW := max(l.sideW-4, 1)
 	focused := m.focus == focusSidebar
-	showPlan := m.plan != nil && m.planShown
 
-	// Plan section: header + one row per task.
-	var lines []string
-	if showPlan {
-		lines = append(lines, renderPlanHeader(m.plan.Title, m.planTasks, innerW)...)
-		cur := currentTaskID(m.planTasks, m.threadID)
-		running := make(map[string]bool, len(m.tasks))
-		for _, t := range m.tasks {
-			running[t.id] = true
-		}
-		for _, r := range m.planRows {
-			if r.kind != rowTask {
-				continue
-			}
-			lines = append(lines, renderTaskRow(r, innerW, rowState{
-				selected: focused && r.id == m.sidebarSelID,
-				current:  r.id == cur,
-				live:     r.task.AssigneeThreadID != "" && running[r.task.AssigneeThreadID],
-				frame:    m.frame,
-			}))
-		}
-		lines = append(lines,
-			faintStyle.Render(strings.Repeat("─", innerW)),
-			dimStyle.Render("delegates"))
+	// Sections (tool-pushed markdown) then running delegates; the body is
+	// clipped to the panel so a long section cannot push the stats away.
+	sel := ""
+	if focused {
+		sel = m.sidebarSelID
 	}
-
-	// Delegate section: running sub-agents, always below the plan.
-	nDelegates := 0
-	for _, r := range m.planRows {
-		if r.kind != rowDelegate {
-			continue
-		}
-		i := nDelegates
-		nDelegates++
-		dot := lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen)).Render(spinnerFrames[(m.frame+i*3)%len(spinnerFrames)])
-		name := wrapOneLine(r.agent, innerW-4)
-		id := faintStyle.Render(r.id[:min(6, len(r.id))])
-		row := dot + " " + lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Render(name)
-		if focused && r.id == m.sidebarSelID {
-			row = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent2)).Render("▸ ") + row
-		} else {
-			row = "  " + row
-		}
-		lines = append(lines, row, "    "+id)
-	}
-	if nDelegates == 0 {
-		if showPlan {
-			lines = append(lines, faintStyle.Render("no active delegates"))
-		} else {
-			lines = append(lines, "", dimStyle.Render("no active tasks"), faintStyle.Render("delegate work to see"), faintStyle.Render("sub-agents appear here"))
-		}
-	}
+	lines := buildSidebarLines(m.sidebar, innerW, m.frame, sel)
 
 	// Stats block pinned to the bottom of the panel.
 	stat := func(k string, v any) string {
@@ -1177,17 +1104,16 @@ func (m *model) renderSide(l layout) string {
 		stat("msgs", len(m.messages)),
 	}
 	avail := l.bodyH - 2 - 1 // inside borders, minus title row
+	if room := avail - len(stats); len(lines) > room {
+		lines = lines[:max(room, 0)] // keep the stats visible
+	}
 	pad := avail - len(lines) - len(stats)
 	for ; pad > 0; pad-- {
 		lines = append(lines, "")
 	}
 	lines = append(lines, stats...)
 
-	title := "TASKS"
-	if showPlan {
-		title = "PLAN"
-	}
-	return m.panel(title, strings.Join(lines, "\n"), l.sideW, l.bodyH, focused, colPink)
+	return m.panel("SIDEBAR", strings.Join(lines, "\n"), l.sideW, l.bodyH, focused, colPink)
 }
 
 // --- Commands ---
@@ -1198,7 +1124,7 @@ func (m *model) sendMessage(text string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	events, tid := m.system.HandleMessageWithContext(ctx, text, m.threadID)
 	m.threadID = tid
-	m.refreshPlan()
+	m.refreshSidebar()
 	m.cancel = cancel
 
 	go func() {

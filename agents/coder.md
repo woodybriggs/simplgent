@@ -6,6 +6,7 @@ tools:
   - file_read
   - file_edit
   - file_write
+  - compact_history
 ---
 
 ## Purpose

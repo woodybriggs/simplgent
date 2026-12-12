@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/Shopify/go-lua"
+
+	"simplgent/internal/kv"
 )
 
 // Sandbox runs a Lua script in a restricted environment governed by a ToolPolicy.
@@ -20,12 +22,51 @@ type Sandbox struct {
 	gatekeeper Gatekeeper
 	output     bytes.Buffer
 	scriptDir  string // directory of the currently executing script, for require resolution
+	kv         *kv.Store
+	// sidebar persists Lua-owned sidebar sections (see WithSidebar;
+	// nil = require("sidebar") is unavailable).
+	sidebar SidebarSetter
+	// openers holds per-sandbox module openers checked before the package
+	// moduleOpeners map. Modules that need a handle bound to this sandbox
+	// (e.g. kv → the store) register here via Options.
+	openers map[string]lua.Function
+	// inUpdate is set while an kv.update callback is running: any nested
+	// kv.* call must fail cleanly because the store's stripe locks are not
+	// reentrant (see Sandbox.kvGuard).
+	inUpdate bool
+	// idGen mints unique record IDs for scripts that create durable
+	// entries (registered via WithIDGen; nil = no new_id() global).
+	idGen func() string
+}
+
+// Option customizes a Sandbox at construction time.
+type Option func(*Sandbox)
+
+// WithKV binds a kv.Store to the sandbox so require("kv") resolves. Without
+// it, require("kv") falls through to the normal "module not found" path.
+func WithKV(store *kv.Store) Option {
+	return func(sb *Sandbox) {
+		sb.kv = store
+		if sb.openers == nil {
+			sb.openers = make(map[string]lua.Function)
+		}
+		sb.openers["kv"] = sb.openKV
+	}
+}
+
+// WithIDGen registers a global new_id() function backed by fn so scripts
+// that create durable records (e.g. plan.lua) can mint unique identifiers
+// without a math library in the sandbox.
+func WithIDGen(fn func() string) Option {
+	return func(sb *Sandbox) {
+		sb.idGen = fn
+	}
 }
 
 // NewSandbox creates a sandboxed Lua VM. The policy controls which standard
 // libraries are available and whether each module/function requires approval.
 // If gatekeeper is nil, an AutoApprover is used.
-func NewSandbox(policy *ToolPolicy, gatekeeper Gatekeeper) *Sandbox {
+func NewSandbox(policy *ToolPolicy, gatekeeper Gatekeeper, opts ...Option) *Sandbox {
 	if policy == nil {
 		policy = &ToolPolicy{}
 	}
@@ -38,6 +79,10 @@ func NewSandbox(policy *ToolPolicy, gatekeeper Gatekeeper) *Sandbox {
 		L:          l,
 		policy:     policy,
 		gatekeeper: gatekeeper,
+		openers:    make(map[string]lua.Function),
+	}
+	for _, opt := range opts {
+		opt(sb)
 	}
 
 	// Open only the base library (_G, print, type, tostring, pcall, etc.).
@@ -63,6 +108,16 @@ func NewSandbox(policy *ToolPolicy, gatekeeper Gatekeeper) *Sandbox {
 	// Register runtime globals (date, time, locale, platform, cwd).
 	sb.registerRuntimeGlobals()
 
+	// Optional new_id() for scripts minting durable record IDs.
+	if sb.idGen != nil {
+		idGen := sb.idGen
+		l.PushGoFunction(func(l *lua.State) int {
+			l.PushString(idGen())
+			return 1
+		})
+		l.SetGlobal("new_id")
+	}
+
 	return sb
 }
 
@@ -76,15 +131,40 @@ func (sb *Sandbox) Execute(scriptPath string, args map[string]any) (string, erro
 	// Track the script directory for require resolution.
 	sb.scriptDir = filepath.Dir(scriptPath)
 
-	// Set the args global.
-	// Normalize escape sequences in string values so diffs and multi-line
-	// content survive the JSON → Go → Lua pipeline intact. LLMs often
-	// double-escape (e.g. \\n instead of \n) which breaks text matching.
+	sb.setArgs(args)
+
+	// Run the script.
+	if err := lua.DoFile(sb.L, scriptPath); err != nil {
+		return "", fmt.Errorf("lua error: %w", err)
+	}
+
+	return sb.output.String(), nil
+}
+
+// ExecuteCode runs in-memory Lua code with the same args contract as
+// Execute (args global, thread_meta/agent passthrough) but no script
+// path — used for embedded scripts such as plan.lua. The script dir is
+// cleared, so require resolves built-ins only (plus .lua files relative
+// to the working directory).
+func (sb *Sandbox) ExecuteCode(code string, args map[string]any) (string, error) {
+	sb.output.Reset()
+	sb.scriptDir = ""
+	sb.setArgs(args)
+	if err := lua.DoString(sb.L, code); err != nil {
+		return "", fmt.Errorf("lua error: %w", err)
+	}
+	return sb.output.String(), nil
+}
+
+// setArgs publishes the call arguments as the args global — normalizing
+// escape sequences first so diffs and multi-line content survive the
+// JSON → Go → Lua pipeline (LLMs often double-escape \\n) — and mirrors
+// thread_meta/agent as top-level globals when present.
+func (sb *Sandbox) setArgs(args map[string]any) {
 	args = normalizeEscapes(args)
 	pushMap(sb.L, args)
 	sb.L.SetGlobal("args")
 
-	// If thread_meta is in args, register it as a top-level global too.
 	if args != nil {
 		if meta, ok := args["thread_meta"]; ok {
 			pushAny(sb.L, meta)
@@ -95,13 +175,6 @@ func (sb *Sandbox) Execute(scriptPath string, args map[string]any) (string, erro
 			sb.L.SetGlobal("agent")
 		}
 	}
-
-	// Run the script.
-	if err := lua.DoFile(sb.L, scriptPath); err != nil {
-		return "", fmt.Errorf("lua error: %w", err)
-	}
-
-	return sb.output.String(), nil
 }
 
 // ExecuteString runs a Lua code string (no file path). Used for config files
@@ -153,8 +226,10 @@ func (sb *Sandbox) luaRequire(l *lua.State) int {
 	}
 
 	// Find the opener for this module.
-	opener, ok := moduleOpeners[name]
-	if !ok {
+	opener, ok := sb.openers[name]
+	if ok {
+		// Per-sandbox opener wins: it carries handles this sandbox owns.
+	} else if opener, ok = moduleOpeners[name]; !ok {
 		// Not a built-in module — try to load a .lua file.
 		return sb.luaRequireFile(l, name)
 	}
@@ -281,6 +356,7 @@ var moduleOpeners = map[string]lua.Function{
 	"os":     lua.OSOpen,
 	"debug":  lua.DebugOpen,
 	"bit32":  lua.Bit32Open,
+	"json":   jsonOpen,
 }
 
 // registerSafeOS opens the full os library, creates a safe table with only
@@ -456,6 +532,12 @@ func pushAny(l *lua.State, v any) {
 		l.CreateTable(len(val), 0)
 		for i, elem := range val {
 			pushAny(l, elem)
+			l.RawSetInt(-2, i+1)
+		}
+	case []string:
+		l.CreateTable(len(val), 0)
+		for i, elem := range val {
+			l.PushString(elem)
 			l.RawSetInt(-2, i+1)
 		}
 	default:

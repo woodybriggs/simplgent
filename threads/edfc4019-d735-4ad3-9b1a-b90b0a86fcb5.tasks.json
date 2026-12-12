@@ -7,6 +7,30 @@
       "status": "active",
       "created_at": "2026-12-12T02:51:21.721021Z",
       "updated_at": "2026-12-12T02:51:21.721021Z"
+    },
+    {
+      "id": "fab733ac-302d-47b4-94bf-ef412ba0d7dd",
+      "title": "TUI improvements: plan panel completion (Phase 2 slice)",
+      "owner_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "status": "active",
+      "created_at": "2026-12-12T04:01:40.633235Z",
+      "updated_at": "2026-12-12T04:01:40.633235Z"
+    },
+    {
+      "id": "3182f513-808c-41db-9980-13e79075e7df",
+      "title": "Replace TaskBoard with Lua-owned KV store",
+      "owner_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "status": "active",
+      "created_at": "2026-12-12T06:01:02.180929Z",
+      "updated_at": "2026-12-12T06:01:02.180929Z"
+    },
+    {
+      "id": "2445e040-7786-431e-80a9-bfff6a31134a",
+      "title": "Lua-owned sidebar sections: tools render markdown into the TUI sidebar",
+      "owner_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "status": "active",
+      "created_at": "2026-12-12T12:46:17.685669Z",
+      "updated_at": "2026-12-12T12:46:17.685669Z"
     }
   ],
   "tasks": [
@@ -65,6 +89,205 @@
       "result_summary": "Verified: vet clean, full race suite green, workflow addable. Working tree also contains many pre-existing unrelated changes left untouched",
       "created_at": "2026-12-12T02:51:21.723268Z",
       "updated_at": "2026-12-12T02:55:36.841869Z"
+    },
+    {
+      "id": "2d624053-a298-49cd-abe0-284453719d1c",
+      "plan_id": "fab733ac-302d-47b4-94bf-ef412ba0d7dd",
+      "title": "Backend: auto-write result_summary/failure into TaskBoard when a child delegate completes (PLAN.md:164, ThreadManager.notify)",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5.ee7e0215-ef76-46cd-8286-65307b4b1b54",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Child-completion → TaskBoard wire-back implemented (PLAN.md:164): notify now carries (status, message), syncs the root board via new TaskBoard.UpdateAssignedTasks(root, assigneeThreadID, status, summary) (single atomic write, terminal-overwrite), then appends the inbox notification; boards-nil guard + best-effort logging. Call sites: success→done, error/panic→failed, cancel→cancelled. Tests added: TestUpdateAssignedTasks (assignment match/no-op/persistence), TestNotifyWiresAssignedTaskOutcome (notify wiring + no-op). Updated 2 legacy notify test callers. Full gate green.",
+      "created_at": "2026-12-12T04:01:40.635073Z",
+      "updated_at": "2026-12-12T08:41:35.197137Z"
+    },
+    {
+      "id": "767854e7-156d-48bc-bc4c-82d0876464f6",
+      "plan_id": "fab733ac-302d-47b4-94bf-ef412ba0d7dd",
+      "title": "TUI: Enter on delegate-backed plan row → switch to that delegate's transcript (replace stub at main.go:495)",
+      "status": "cancelled",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Superseded: Enter-on-row navigation is dropped by the new Lua-owned sidebar design (plan 2445e040); sections are read-only markdown with no row selection.",
+      "created_at": "2026-12-12T04:01:40.635381Z",
+      "updated_at": "2026-12-12T12:47:19.154743Z"
+    },
+    {
+      "id": "da97b9b4-c5d4-4b4e-b8dd-ddfb27243435",
+      "plan_id": "fab733ac-302d-47b4-94bf-ef412ba0d7dd",
+      "title": "CLI: add plan_update event handling — print compact plan table",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "CLI plan_update handling added: cmd/cli/plan.go (formatPlanTable pure fn + taskGlyph, empty-board → \"\", malformed → error surfaced as \"[plan] bad snapshot\"), case \"plan_update\" in main.go switch, cmd/cli/plan_test.go (5 tests: full table, empty, tasks-only, malformed, unknown glyph). Full gate green: gofmt clean, go vet ./..., go test -mod=vendor -race -count=1 ./... all ok.",
+      "created_at": "2026-12-12T04:01:40.635922Z",
+      "updated_at": "2026-12-12T14:16:50.880209Z"
+    },
+    {
+      "id": "9b0bb8e1-7639-491a-aed1-1c3044dd0874",
+      "plan_id": "fab733ac-302d-47b4-94bf-ef412ba0d7dd",
+      "title": "TUI: token/cost readout in header (data already in thread_meta, needs rendering)",
+      "status": "in_progress",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-12T04:01:40.63634Z",
+      "updated_at": "2026-12-12T14:32:22.679701Z"
+    },
+    {
+      "id": "05a23bdb-532a-41d4-9d0f-3b7b96f456d5",
+      "plan_id": "fab733ac-302d-47b4-94bf-ef412ba0d7dd",
+      "title": "Verify: make test green, manual TUI smoke check, CI green after push",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-12T04:01:40.637066Z",
+      "updated_at": "2026-12-12T04:01:40.637066Z"
+    },
+    {
+      "id": "0c8bd7d1-cd56-4484-8079-3f66ec493eac",
+      "plan_id": "3182f513-808c-41db-9980-13e79075e7df",
+      "title": "Research existing Go KV libraries (pure-Go, embedded, atomic) and pick one",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Selected bbolt (go.etcd.io/bbolt v1.5.1, MIT, pure-Go, single file, MVCC readers). Verified constraints: Go 1.26, vendored, no-cgo, license bar OK. Rejected Pebble/badger (overkill), goleveldb (dead), sqlite (footprint). Glue est ~800 LOC; per-key mutex for RMW; threads/kv.db coexists with *.jsonl and *.tasks.json; dual-read migration with legacy importer.",
+      "created_at": "2026-12-12T06:01:02.181915Z",
+      "updated_at": "2026-12-12T06:04:12.986906Z"
+    },
+    {
+      "id": "50d6297a-2c01-4643-a6b7-20021ea299f6",
+      "plan_id": "3182f513-808c-41db-9980-13e79075e7df",
+      "title": "Design KV primitive API + thread_meta injection at tool dispatch",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Design complete (internal/kv API: Open/Get/Set/Delete/List/Update with 256 striped mutexes, 1MiB value cap, single \"kv\" bucket; Lua surface: kv.* nil+err convention + kv.update with reentrancy guard + json companion module; thread_meta injected at loop.go after parseToolArgs with thread_id/root_thread_id/agent/tool; auto-allowed policy; System wiring + System.Close; 14-test race plan; non-goals listed). Key flags: luaRunner.Execute drops args (loop.go:191-195) must be fixed; Lua sandbox gatekeeper is nil today so kv policy is decorative; fresh VM per tool call.",
+      "created_at": "2026-12-12T06:01:02.182506Z",
+      "updated_at": "2026-12-12T06:22:38.31779Z"
+    },
+    {
+      "id": "b8a40ea2-5ff7-41d4-80df-a5091f9e36a8",
+      "plan_id": "3182f513-808c-41db-9980-13e79075e7df",
+      "title": "Implement kv module + thread_meta with -race concurrency tests",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Shipped green under `go vet ./... \u0026\u0026 go test -race ./... -count=1`. internal/kv (bbolt, 256 striped mutexes, 1MiB/4096B caps, Update RMW); luasbox kv+json modules (nil+err convention, kv.update reentrancy guard, kvErr no longer double-prefixes \"kv: \"); sandbox registers modules via variadic Option/WithKV; System wires kv.Open(storeDir/kv.db) + idempotent Close (CLI defer, serve after Listen, TUI both ctrl+c paths); dispatch injects thread_meta into args (args≈thread_meta for empty-arg calls — test updated to new contract); luaRunner forwards args. Fixed pull.go negative-index bug (AbsIndex before PushNil — go-lua Next on shifted stack panicked), restored vendor go-lua io.go clobbered by go mod vendor, replaced ^-anchored string.find asserts (go-lua find is plain-substring) with sub prefix checks. New tests: kv_test, kv_json_test, kv_threadmeta_test (dispatch, include passthrough, lifecycle, cross-thread RMW).",
+      "created_at": "2026-12-12T06:01:02.183032Z",
+      "updated_at": "2026-12-12T08:16:26.100023Z"
+    },
+    {
+      "id": "c3bd6587-13f7-4632-91f4-d4a2bd93fe1f",
+      "plan_id": "3182f513-808c-41db-9980-13e79075e7df",
+      "title": "Port plan tool to Lua over kv (plan.lua), retire TaskBoard methods",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5.ee7e0215-ef76-46cd-8286-65307b4b1b54",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Ported plan tool to plan.lua; TaskBoard retired. Verification complete: full gate clean — go vet ./... + go test -mod=vendor -race -count=1 ./... exit=0, 8 pkgs ok, 0 FAIL. Fixed pre-existing flake root cause in internal/luasbox/globals.go: locale lookups no longer os.Exit(1) when the `defaults` subprocess crashes — non-fatal localeStr fallback to built-in formats; 0 locale messages in final run.",
+      "created_at": "2026-12-12T06:01:02.183547Z",
+      "updated_at": "2026-12-12T11:16:17.134873Z"
+    },
+    {
+      "id": "ad553951-227c-4b96-bc14-3c313b38a1f0",
+      "plan_id": "3182f513-808c-41db-9980-13e79075e7df",
+      "title": "Migrate tests and re-point emitPlanUpdate / TUI snapshot path",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Verified complete (no code changes needed — migration landed with Task 4): emitPlanUpdate/GetPlan/GetPlanSnapshot all re-pointed to planSnapshot→plan.lua over kv; TUI consumes plan_update events + 400ms GetPlanSnapshot poll with forwardChildEvent root-restamp; tests migrated to execPlan/parsePlanSnapshot/mustBoardSnapshot (plan_event, plan_tool, taskboard, thread_manager incl. TestNotifyWiresAssignedTaskOutcome); no old TaskBoard API refs remain (.tasks.json only read by importLegacyBoards). Full gate clean: go vet ./... + go test -mod=vendor -race -count=1 ./... exit=0, 8 pkgs ok, 0 FAIL. Vendor diff is intentional: bbolt v1.5.1 added + x/sys bumped to v0.45.0 by go mod vendor.",
+      "created_at": "2026-12-12T06:01:02.184067Z",
+      "updated_at": "2026-12-12T11:20:02.599336Z"
+    },
+    {
+      "id": "8e5605f2-ee86-49b3-a46b-d87d28341b50",
+      "plan_id": "3182f513-808c-41db-9980-13e79075e7df",
+      "title": "Fix list_tasks output to print task IDs as the first column of each row (spec says IDs are included; rendered output omits them — formatting fix, IDs already in payload)",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Fixed in internal/core/list_tasks.go (rendering extracted from loop.go case): rows now show full task ID + agent + status + summary; full ID enables exact check_task/await_task/stop resolution. New list_tasks_test.go; go vet clean, go test -race ./... -count=1 all ok.",
+      "created_at": "2026-12-12T10:03:42.945207Z",
+      "updated_at": "2026-12-12T10:21:55.254063Z"
+    },
+    {
+      "id": "a370fad9-3c3a-45b8-bffc-a5f3c788fbfe",
+      "plan_id": "2445e040-7786-431e-80a9-bfff6a31134a",
+      "title": "Design + implement sidebar section registry in internal/core (root-scoped sections, tool-scoped auto-keying, mutex, derived delegates section, GetSidebarSnapshot) with -race tests",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "sidebar.go registry + tests added; gate green (gofmt, vet, race tests 1.776s)",
+      "created_at": "2026-12-12T12:46:17.686753Z",
+      "updated_at": "2026-12-12T13:02:41.716087Z"
+    },
+    {
+      "id": "770f6583-a1dc-4aea-a967-1552f5d18f82",
+      "plan_id": "2445e040-7786-431e-80a9-bfff6a31134a",
+      "title": "Add luasbox WithSidebar option + sidebar Lua module (set/clear/nil+err convention, 64KiB cap, self-scope via thread_meta) with sandbox tests",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Added internal/luasbox/sidebar.go (SidebarSetter func type, WithSidebar option, openSidebar/set/clear with nil+err convention, self-scope via thread_meta global), sidebar field on Sandbox, and sidebar_test.go (bridge semantics + error convention). Full gate green: go vet ./... \u0026\u0026 go test -mod=vendor -race -count=1 ./... all packages ok.",
+      "created_at": "2026-12-12T12:46:17.68734Z",
+      "updated_at": "2026-12-12T13:15:09.534099Z"
+    },
+    {
+      "id": "a419ab5f-3d40-474d-8fe0-b4f86ae984af",
+      "plan_id": "2445e040-7786-431e-80a9-bfff6a31134a",
+      "title": "Wire dispatch: tool.go builds sandbox with WithSidebar; emit sidebar_update push event after any tool call when dirty; relay in forwardChildEvent with root re-stamp",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Wire dispatch complete: tools.Tool.Sidebar field + LoadFromMarkdown WithSidebar append; scanTools stamps t.Sidebar=s.SetSidebarSection; dispatch emits sidebar_update after tool call gated by TakeSidebarDirty (no allowed/execErr gate; canceled path leaves dirty for poll backstop); emitSidebarUpdate in sidebar.go (always emits, incl. \"\" so clears propagate); forwardChildEvent relays+re-stamps sidebar_update; StreamEvent Type comment updated; runPlan gets WithSidebar + injects thread_meta only if absent. Tests in sidebar_event_test.go (dirty push e2e, clean no-emote, forward re-stamp). Full gate green.",
+      "created_at": "2026-12-12T12:46:17.687833Z",
+      "updated_at": "2026-12-12T13:23:14.495555Z"
+    },
+    {
+      "id": "50aae0f4-7ff4-4b6c-b0de-e70150725df1",
+      "plan_id": "2445e040-7786-431e-80a9-bfff6a31134a",
+      "title": "Rewrite TUI: replace plan.go with sections.go (generic section renderer using renderMarkdown); strip plan machinery from main.go (planRows, selection, ctrl+p, plan_update, refreshPlan/applyPlan) and add sidebar_update + poll reconcile",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "TUI rewrite complete and gated: cmd/simplgent-tui/sections.go replaces plan.go (generic section renderer + parseSidebarSnapshot/buildSidebarLines, pure); plan.go/plan_test.go deleted, sections_test.go added; main.go stripped of plan machinery (planRows/plan/planTasks/planSrc/planShown, ctrl+p, plan_update, refreshPlan/applyPlan/rebuildRows) and rewired to sidebar/sidebarSrc + sidebar_update event + refreshSidebar/applySidebar/GetSidebarSnapshot 400ms poll reconcile; renderSide renders buildSidebarLines with stats clipping; resume.go resets sidebar state; footer hints updated. Fixed string-literal corruption (\\n as real newline) in sections.go/sections_test.go via python repair. Full gate green: gofmt (vendor-only diffs), go vet ./..., go test -mod=vendor -race -count=1 ./... all pass.",
+      "created_at": "2026-12-12T12:46:17.688366Z",
+      "updated_at": "2026-12-12T14:04:29.369971Z"
+    },
+    {
+      "id": "46ea59ba-16dd-48cf-8338-24f9bf587b0e",
+      "plan_id": "2445e040-7786-431e-80a9-bfff6a31134a",
+      "title": "Port plan.lua to render its own section via sidebar.set (markdown status/counts/progress), keep tool result text unchanged",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "plan.lua now self-renders its sidebar section: require(\"sidebar\"), glyph() mirroring cmd/cli/plan.go taskGlyph, render_section() (latest plan title + status + N/M done + per-task glyph list), called once at script tail under pcall so a render failure never fails a landed mutation (tool result text unchanged); empty board → sidebar.clear(). Added TestPlanRendersSidebarSection in taskboard_test.go (empty → create → update assertions). Staged the two deleted TUI plan.go/plan_test.go files so git ls-files-based gofmt gate passes. Full gate green: gofmt clean, go vet ./..., go test -mod=vendor -race -count=1 ./... all ok.",
+      "created_at": "2026-12-12T12:46:17.688835Z",
+      "updated_at": "2026-12-12T14:30:48.44004Z"
+    },
+    {
+      "id": "508f5d13-87b0-430b-84bd-fe56aa38a30a",
+      "plan_id": "2445e040-7786-431e-80a9-bfff6a31134a",
+      "title": "Migrate/retire plan-specific TUI tests, add sections tests, run full gate gofmt + go vet + go test -race ./...",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Migration verified complete: plan_test.go deleted (staged), sections_test.go has TestParseSidebarSnapshot + TestBuildSidebarLines covering snapshot parsing and rendering; grep confirms zero remaining plan_update/refreshPlan/applyPlan/planRows references in cmd/simplgent-tui. Full gate already green post-staging (gofmt clean via git ls-files, go vet ./..., go test -mod=vendor -race -count=1 ./... all ok) with no Go tree changes since. Task superseded by tasks 50aae0f4/46ea59ba.",
+      "created_at": "2026-12-12T12:46:17.689316Z",
+      "updated_at": "2026-12-12T14:32:01.49877Z"
     }
   ]
 }

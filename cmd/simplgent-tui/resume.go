@@ -93,10 +93,9 @@ func (m *model) loadThread(threadID string) error {
 	m.err = nil
 	m.followTail = true
 	m.bgBusy = false // the busy observation belonged to the previous view
-	// Plans are keyed to the root thread; refetch for the newly viewed one.
-	m.plan, m.planTasks, m.planSrc = nil, nil, ""
-	m.refreshPlan()
-	m.rebuildRows()
+	// The sidebar is keyed to the root thread; refetch for the new view.
+	m.sidebar, m.sidebarSrc = sidebarSnapshot{}, ""
+	m.refreshSidebar()
 	m.updateViewportContent()
 	return nil
 }
@@ -110,8 +109,7 @@ func (m *model) newThread() {
 	m.err = nil
 	m.followTail = true
 	m.bgBusy = false
-	m.plan, m.planTasks, m.planSrc = nil, nil, ""
-	m.rebuildRows()
+	m.sidebar, m.sidebarSrc = sidebarSnapshot{}, ""
 	m.updateViewportContent()
 }
 

@@ -19,6 +19,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("failed to initialize system: %v", err)
 	}
+	defer system.Close()
 
 	// Prompt-policy tool calls wait for our stdin answer instead of being
 	// denied outright (see the approval_request case below).
@@ -91,6 +92,15 @@ func main() {
 					}
 				}
 				system.ResolveApproval(a.ID, d)
+			case "plan_update":
+				table, err := formatPlanTable(event.Result)
+				if err != nil {
+					fmt.Printf("\n[plan] bad snapshot: %v\n", err)
+					continue
+				}
+				if table != "" {
+					fmt.Print(table)
+				}
 			case "error":
 				fmt.Printf("\nerror: %s\n", event.Error)
 			case "done":

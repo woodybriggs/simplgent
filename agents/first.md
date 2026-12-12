@@ -5,6 +5,7 @@ tools:
   - reload
   - do_task
   - delegate_task
+  - compact_history
   - check_task
   - await_task
   - stop_task

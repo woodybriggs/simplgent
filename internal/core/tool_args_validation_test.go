@@ -117,8 +117,14 @@ func TestEmptyGenericToolArgsStillExecute(t *testing.T) {
 	if res := toolResultFor(seen, "call_1"); res != "ran" {
 		t.Fatalf("tool result = %q, want %q", res, "ran")
 	}
-	if got != nil {
-		t.Fatalf("args for empty-arguments call = %#v, want nil", got)
+	// The empty-arguments contract still holds: an omitted/empty arguments
+	// object must not be rejected — the tool runs with nothing beyond the
+	// thread_meta that dispatch now injects on every call.
+	if len(got) != 1 {
+		t.Fatalf("args for empty-arguments call = %#v, want only thread_meta", got)
+	}
+	if got["thread_meta"] == nil {
+		t.Fatalf("args for empty-arguments call = %#v, want thread_meta injected", got)
 	}
 }
 

@@ -11,6 +11,9 @@ func PullTable(l *lua.State, idx int) map[string]any {
 	if !l.IsTable(idx) {
 		return nil
 	}
+	// Normalize before PushNil: a negative idx would otherwise shift onto
+	// the nil key and make Next index a non-table.
+	idx = l.AbsIndex(idx)
 	result := make(map[string]any)
 
 	// Push nil for the first key.
@@ -55,18 +58,19 @@ func pullAny(l *lua.State, idx int) any {
 
 // isArrayTable checks if a table is a sequential array (integer keys 1..n).
 func isArrayTable(l *lua.State, idx int) bool {
+	idx = l.AbsIndex(idx)
 	l.PushNil()
 	i := 0
 	for l.Next(idx) {
 		i++
 		// Check that the key is an integer.
 		if l.TypeOf(-2) != lua.TypeNumber {
-			l.Pop(1)
+			l.Pop(2) // pop value AND key — a leaked key corrupts relative indices for nested pulls
 			return false
 		}
 		key, _ := l.ToNumber(-2)
 		if int(key) != i {
-			l.Pop(1)
+			l.Pop(2)
 			return false
 		}
 		l.Pop(1)
@@ -76,6 +80,7 @@ func isArrayTable(l *lua.State, idx int) bool {
 
 // pullArray reads an array-like Lua table into a Go slice.
 func pullArray(l *lua.State, idx int) []any {
+	idx = l.AbsIndex(idx)
 	var result []any
 	l.PushNil()
 	for l.Next(idx) {

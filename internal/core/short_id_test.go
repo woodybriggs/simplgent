@@ -35,5 +35,5 @@ func TestNotifyShortThreadIDDoesNotPanic(t *testing.T) {
 	}
 	s := newCancelTestSystem(t, handler, nil)
 
-	s.threads.notify("parent-root", "ab", "coder", "done")
+	s.threads.notify("parent-root", "ab", "coder", "done", "done")
 }

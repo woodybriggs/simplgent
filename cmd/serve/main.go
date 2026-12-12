@@ -20,5 +20,7 @@ func main() {
 
 	server := simplgent.NewServer(system)
 	fmt.Printf("simplgent server listening on %s\n", *addr)
-	log.Fatal(server.Listen(*addr))
+	err = server.Listen(*addr)
+	system.Close()
+	log.Fatal(err)
 }

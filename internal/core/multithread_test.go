@@ -420,7 +420,7 @@ func TestChildLoopDoesNotDrainParentNotifications(t *testing.T) {
 	// A notification for the parent lands while the child's loop is live
 	// (blocked in its first LLM call — pre-fix, the child's loop drained
 	// the global notification channel and stole it).
-	s.threads.notify(parentID, childID, "explorer", "task finished")
+	s.threads.notify(parentID, childID, "explorer", "done", "task finished")
 
 	// While the child loop runs, its own log must never contain the
 	// notification — repeatedly observed, not a one-shot check.
