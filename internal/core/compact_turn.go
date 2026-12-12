@@ -114,6 +114,11 @@ State only what the activity log shows. Never guess, infer or fill in details it
 	}
 	var summary strings.Builder
 	for chunk := range ch {
+		// P0-5: never rewrite history from a truncated summary stream —
+		// an empty or partial summary would erase the turn's work.
+		if chunk.Err != nil {
+			return nil, false, fmt.Errorf("turn summary stream: %w", chunk.Err)
+		}
 		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
 			summary.WriteString(chunk.Choices[0].Delta.Content)
 		}

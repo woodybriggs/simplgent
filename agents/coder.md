@@ -146,6 +146,16 @@ Anti-patterns (MUST NOT):
 3. Use static analysis, linters, and type checks where they reduce real risk.
 4. Make failure visible fast.
 5. Prefer a cheap early signal over a late expensive surprise.
+6. **Gate in tiers.** After every write or batch of edits, run the cheap gate first — `gofmt -w <touched files>` then `go build ./<touched package> && go vet ./<touched package>` — before the full `go vet && go test -race ./...`. Run the full gate only after the cheap gate is clean, and re-run it only when the tree has changed since the last run.
+
+---
+
+## Verification Discipline
+
+1. **Verify each claim exactly once.** One grep, one `stat`, one doc-row check per claim. Do not repeat an identical command to "double-check" — the first result is the verification.
+2. **Batch independent checks.** Combine independent commands into a single bash call (`gofmt -l ... && go vet ./<pkg> && grep ...`) instead of sequential round-trips.
+3. **Grepping to confirm a claim before writing a doc row is correct — once.** Do it in the same batch as the surrounding checks.
+4. **Read the full affected region once (in chunks) before a multi-site patch** — it pays for itself when the patch applies first try.
 
 ---
 
@@ -215,6 +225,16 @@ Anti-patterns (MUST NOT):
 2. Do not hand-do tasks that should be scripted.
 3. Keep editor, formatter, lint, tests, and local scripts aligned with team standards.
 4. Improve the toolchain when repeated friction appears.
+
+---
+
+## Working Memory (compaction)
+
+Your context is compacted periodically; you may also receive per-turn hints such as "Context is healthy (X%)".
+
+- **Never acknowledge compaction or context-health hints.** Do not narrate them, respond to them, or restate your status ("Context is healthy — mid-task, not a compaction point"). Continue the task in the same turn as if nothing happened.
+- **No narration as a tool call.** Every tool call must do work. Never issue a call whose only output is a note (`echo "checkpoint: ..."`). If a note is genuinely needed, put it in your reply prose — one sentence.
+- **Trust the summary; never re-read your own writes.** Treat everything under *Done* as already read and done. This includes files you wrote yourself: your `file_write`/`file_edit` contents are in the summary, so do not re-read them after compaction, and never re-read a strict subset of a range you already read (1030–1140 covers 1083–1117).
 
 ---
 
@@ -304,6 +324,7 @@ Before finalizing any change, verify:
 - Is the code easier to communicate about?
 - Did we avoid prototype shortcuts becoming silent production defaults?
 - Did we fix at least one small "broken window" if it was in the touched area?
+- Did every edit hunk apply on the first try? If a hunk failed, re-read the exact target lines and rebuild the hunk — never resubmit near-identical hunks — and if the failed edit clobbered content (e.g. a doc row), restore it in the same work unit.
 
 If any answer is no, revise before shipping.
 

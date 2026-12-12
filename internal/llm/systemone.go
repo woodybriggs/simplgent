@@ -25,10 +25,10 @@ type SystemOneQuestion struct {
 
 // SystemOneRequest is the wire format for POST /v1/systemone.
 type SystemOneRequest struct {
-	Model     string                          `json:"model"`
-	State     any                             `json:"state"`
-	Questions map[string]SystemOneQuestion    `json:"questions"`
-	SessionID string                          `json:"session_id,omitempty"`
+	Model     string                       `json:"model"`
+	State     any                          `json:"state"`
+	Questions map[string]SystemOneQuestion `json:"questions"`
+	SessionID string                       `json:"session_id,omitempty"`
 }
 
 // SystemOneResult holds the answers for one question.

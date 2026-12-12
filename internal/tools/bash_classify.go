@@ -8,10 +8,10 @@ import (
 type RiskLevel int
 
 const (
-	RiskSafe       RiskLevel = iota // Read-only, no side effects
-	RiskModerate                     // Local writes, builds, tests
-	RiskDangerous                    // Can delete files, modify system state
-	RiskBlocked                      // Should never run (rm -rf /, dd, etc.)
+	RiskSafe      RiskLevel = iota // Read-only, no side effects
+	RiskModerate                   // Local writes, builds, tests
+	RiskDangerous                  // Can delete files, modify system state
+	RiskBlocked                    // Should never run (rm -rf /, dd, etc.)
 )
 
 func (r RiskLevel) String() string {

@@ -1,0 +1,481 @@
+{
+  "plans": [
+    {
+      "id": "d7aff0a3-0506-474a-9566-d78bb96223a0",
+      "title": "Main loop hardening proposal",
+      "owner_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "status": "active",
+      "created_at": "2026-12-11T03:38:17.613712Z",
+      "updated_at": "2026-12-11T03:38:17.613712Z"
+    },
+    {
+      "id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "F1: LLM request failure must not terminate the turn",
+      "owner_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "status": "active",
+      "created_at": "2026-12-11T05:16:53.150328Z",
+      "updated_at": "2026-12-11T05:16:53.150328Z"
+    },
+    {
+      "id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "Unify event system: per-thread EventLog with cross-thread send + wake",
+      "owner_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "status": "active",
+      "created_at": "2026-12-11T05:30:58.481709Z",
+      "updated_at": "2026-12-11T05:30:58.481709Z"
+    },
+    {
+      "id": "83b30d4b-372d-432c-ba3e-abdbb07c2121",
+      "title": "(cleared)",
+      "owner_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "status": "active",
+      "created_at": "2026-12-11T13:07:14.984197Z",
+      "updated_at": "2026-12-11T13:07:14.984197Z"
+    },
+    {
+      "id": "80113f3e-3e9e-41d7-8fad-c4e2e2837189",
+      "title": "Hardening round 1: timeouts, panics, LLM client, F4.3 persistence slip",
+      "owner_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "status": "active",
+      "created_at": "2026-12-11T13:25:33.725249Z",
+      "updated_at": "2026-12-11T13:25:33.725249Z"
+    },
+    {
+      "id": "805790d7-244a-4aae-8600-759d8118e63a",
+      "title": "Simplgent hardening final batch (F12, P2-11, F6, F14, P2-13)",
+      "owner_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "status": "active",
+      "created_at": "2026-12-11T15:36:40.090161Z",
+      "updated_at": "2026-12-11T15:36:40.090161Z"
+    },
+    {
+      "id": "83f0d948-431c-4dce-b8ad-1b39e07ebc95",
+      "title": "Review sub-threads and improve agent md files",
+      "owner_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "status": "active",
+      "created_at": "2026-12-12T02:01:53.064483Z",
+      "updated_at": "2026-12-12T02:01:53.064483Z"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "f20831a6-f5e4-47ff-8c0a-febbb249f6fb",
+      "plan_id": "d7aff0a3-0506-474a-9566-d78bb96223a0",
+      "title": "Explore project structure and locate the main agent loop",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Explorer mapped runLoop (loop.go:1005–1857), entries, LLM client, tool execution, notification/queue paths",
+      "created_at": "2026-12-11T03:38:17.61453Z",
+      "updated_at": "2026-12-11T04:52:02.889846Z"
+    },
+    {
+      "id": "0f73a13a-9c8b-4b77-9f18-7b728fe964d2",
+      "plan_id": "d7aff0a3-0506-474a-9566-d78bb96223a0",
+      "title": "Analyze failure paths that can cause unintended idle states (tool failures, request failures, compaction, events)",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "14 findings (F1–F14): terminal LLM errors, no timeouts, zero panic recovery, lossy/misrouted notifications, no wakeup, unguarded exits stranding queued work",
+      "created_at": "2026-12-11T03:38:17.615246Z",
+      "updated_at": "2026-12-11T04:52:02.890919Z"
+    },
+    {
+      "id": "13b5bbed-2c0c-4c6a-8508-ced687555c07",
+      "plan_id": "d7aff0a3-0506-474a-9566-d78bb96223a0",
+      "title": "Prepare hardening proposal focused on keeping the loop alive until legitimately done",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Prioritized P0/P1/P2 proposal delivered: single exit gate invariant, error classification+retry, timeouts, panic recovery, stream integrity, notification durability, wakeup channel, budgets/watchdogs, invariant tests",
+      "created_at": "2026-12-11T03:38:17.615889Z",
+      "updated_at": "2026-12-11T04:52:02.89171Z"
+    },
+    {
+      "id": "9285a2f1-f3df-4659-9dcc-825fd6410b1e",
+      "plan_id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "llm: add typed error classification to ChatStream (retryable / terminal / ErrContextLength) at llm.go:199-208, exposing status code and Retry-After",
+      "status": "in_progress",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-11T05:16:53.150899Z",
+      "updated_at": "2026-12-11T13:26:46.562407Z"
+    },
+    {
+      "id": "eb281a38-2948-447f-95fa-34b91b7d6746",
+      "plan_id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "llm: bounded retry inside ChatStream — backoff + jitter, honor Retry-After, ~15-30s total cap, abort on ctx cancel, never retry after the response channel is returned",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-11T05:16:53.151207Z",
+      "updated_at": "2026-12-11T05:16:53.151207Z"
+    },
+    {
+      "id": "240298f5-7ad9-47ae-8c35-270c17623c38",
+      "plan_id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "core: context-length recovery in runLoop (loop.go:1173) — on ErrContextLength force compactThread, rebuild messages, retry once; terminal if compaction fails or is a no-op",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-11T05:16:53.151477Z",
+      "updated_at": "2026-12-11T05:16:53.151477Z"
+    },
+    {
+      "id": "8dbeac3b-ba2b-4403-bfb1-c775f7e83c89",
+      "plan_id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "core: slow-path retry for retryable-class errors at loop.go:1173 — keep turn open, status emit, 15-30s wait, max 2 cycles before exit (decision A); fallback is consumer compensation only",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-11T05:16:53.151756Z",
+      "updated_at": "2026-12-11T05:16:53.151756Z"
+    },
+    {
+      "id": "b7026a24-46f3-4582-9048-a2379b0a802a",
+      "plan_id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "core: exit telemetry — log turn_exit{reason, queued, notifs, running_children} on every non-done exit from runLoop (idle-when-busy observability)",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-11T05:16:53.15207Z",
+      "updated_at": "2026-12-11T05:16:53.15207Z"
+    },
+    {
+      "id": "0d1a231e-878c-4242-ba46-7e66891587aa",
+      "plan_id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "tui: error handler (main.go:613) drains queued inbox and re-dispatches, mirroring the done path (main.go:631-648)",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-11T05:16:53.152356Z",
+      "updated_at": "2026-12-11T05:16:53.152356Z"
+    },
+    {
+      "id": "d65c1731-6ab3-4fdd-b27b-11af9addf942",
+      "plan_id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "server: handleChat re-checks DrainQueued after the events channel closes and re-runs once when non-empty (server.go:76-81)",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-11T05:16:53.152761Z",
+      "updated_at": "2026-12-11T05:16:53.152761Z"
+    },
+    {
+      "id": "a3e83f60-12e8-41c7-a16c-eb308bddd024",
+      "plan_id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "tests: fake-transport suite — 429-then-success, persistent 5xx exhaustion, context-length → compact → retry, cancel-during-backoff, queued messages survive an error exit, no duplicate events",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-11T05:16:53.153157Z",
+      "updated_at": "2026-12-11T05:16:53.153157Z"
+    },
+    {
+      "id": "035924a7-aff7-4e9f-8dc9-22cfdc6598e8",
+      "plan_id": "c30e2ebd-a46f-4925-9723-18552cfbc2f7",
+      "title": "core: wake-up mechanism — a watcher/goroutine re-enters runLoop when the queued inbox is non-empty and no loop is running (after error exit, long outage, or consumer re-dispatch gap), so queued work resumes without user input; must be idempotent (single-flight vs HandleMessageWithContext) and shut down cleanly on thread close",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-11T05:22:31.385686Z",
+      "updated_at": "2026-12-11T05:22:31.385686Z"
+    },
+    {
+      "id": "7dd0b79d-c80a-4376-a74d-0f01bf717898",
+      "plan_id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "design: unified Event envelope + per-thread EventLog API — event kinds (user message, notification, cross-thread), loss policy, drain-all semantics, wake signal, cross-thread routing via ThreadManager registry; settle open decisions (stream-event scope, bus retirement, join-on-drain)",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a.4f48a545-79ee-4171-8af8-959ec01b4746",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Design written to docs/main-loop-hardening.md §[4] (lines 233–457): unified Event envelope (3 kinds, stream events OUT), lossless FIFO EventLog with drain-all-and-clear + join-at-injection, cap-1 coalescing wake channel with turnActive single-flight state machine + idle supervisor, ThreadManager registry with root-key normalization + unregister-on-close, ThreadBus fully deleted (both directions proven dead), bounded error re-entry. 8 risks/open questions left for implementation.",
+      "created_at": "2026-12-11T05:30:58.483848Z",
+      "updated_at": "2026-12-11T07:15:07.524651Z"
+    },
+    {
+      "id": "496fab94-cd91-4119-9cc7-4be1a1ffd649",
+      "plan_id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "core: implement EventLog type in internal/core — per-thread keyed store, FIFO lossless queue, Drain() drain-all-and-clear, Wake() signal channel; concurrency unit tests",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "event.go + event_test.go created: Event envelope (3 kinds), EventLog (lossless FIFO, Drain drain-all-and-clear, DrainByKind, cap-1 coalescing Wake), EventLogStore (Register/Get/Unregister). go build/vet/test -race all green incl. existing tests. Deviations: turn-state fields, telemetry watermark deferred to later tasks; Register made idempotent get-or-create.",
+      "created_at": "2026-12-11T05:30:58.484984Z",
+      "updated_at": "2026-12-11T07:32:25.216955Z"
+    },
+    {
+      "id": "3a6e7511-89f6-43d4-9223-ec4a10dfed9d",
+      "plan_id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "core: cross-thread routing — ThreadManager registry with Send(toThreadID, Event), per-thread ownership, unregister on thread close, root-key normalization (util.go:42)",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a.54299358-e8ca-4b6e-a5db-cc27c5f17b5b",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "thread_manager.go: Send(toThreadID, Event) bool — exact-key (no normalization per design §4.4), Get→Append fast path, registered-but-not-started → Register+Append (parked), stopped/unknown → false; spawn registers child log up front (tm.system.logFor) and Unregisters after runLoop returns (before tm.mu — no nested locks). loop.go: HandleMessageWithContext registers root log via s.logFor; ALSO RESTORED the externally-reverted inbox A migration (eventLogs field, logFor helper, QueueMessage→Append(EventUserMessage), DrainQueued→DrainByKind+join; sync import removed) — the working tree had lost it between tasks. send_test.go: 7 tests (lifecycle w/ gated LLM server, unknown target, no-normalization, park-until-start, stopped-fails, wake signal, Send×Unregister race) all pass -race. Full repo go build/vet/test -race green. Note: event.go/event_test.go survived the revert; rootThreadID normalization stays at call sites (notify migration is task 5ce6360c).",
+      "created_at": "2026-12-11T05:30:58.486737Z",
+      "updated_at": "2026-12-11T08:17:34.351994Z"
+    },
+    {
+      "id": "f3813ac7-fe88-40df-8c37-6c62b8ba9a5b",
+      "plan_id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "core: migrate inbox A — QueueMessage/DrainQueued/injectQueued (loop.go:962-1003) onto EventLog, preserving lossless FIFO + join-on-drain behavior; existing inbox_test.go must pass unchanged",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "loop.go: System.queued/queuedMu → eventLogs EventLogStore (registry on System, not ThreadManager — inbox_test.go builds bare \u0026System{}); logFor helper (exact-key, callers root-normalize); QueueMessage → Append(EventUserMessage); DrainQueued → DrainByKind + join \"\\n\"; injectQueued untouched. event.go: Register now zero-value-safe (lazy map init). go build/vet/test -race all green; inbox_test.go unchanged. Note: task 3a6e7511's claimed artifacts (thread_manager.go logs/Send, send_test.go) are absent from working tree — needs re-do or plan correction.",
+      "created_at": "2026-12-11T05:30:58.487916Z",
+      "updated_at": "2026-12-11T07:45:58.1567Z"
+    },
+    {
+      "id": "5ce6360c-2cd1-4c92-a9b9-28ecc21ca344",
+      "plan_id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "core: migrate notifications B — notify/DrainNotifications (thread_manager.go:267-295) onto per-thread EventLog; fixes the global unkeyed cap-64 channel where any child loop can swallow another thread's notifications",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a.54299358-e8ca-4b6e-a5db-cc27c5f17b5b",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "thread_manager.go: notifications chan + Notifications() removed; notify() now appends Event{EventNotification, Notif} to logFor(rootThreadID(parentID)) — lossless, no cap-64 drop-on-full (F4.1); DrainNotifications(threadID) drains own exact-key log by kind — child logs never contain root notifications, keying fixes child-stealing (F4.2). loop.go: drain site passes threadID. thread_manager_test.go: TestNotificationOnCompletion polls DrainNotifications(parentID) + asserts child log stays empty. send_test.go Send sites already converted to error semantics externally; Send park path (registered-not-started → Register+Append) verified intact. go build/vet/test -race ./... all green.",
+      "created_at": "2026-12-11T05:30:58.488993Z",
+      "updated_at": "2026-12-11T08:54:57.464069Z"
+    },
+    {
+      "id": "e91c3261-78fa-43ae-988b-04183efced5d",
+      "plan_id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "core: wire wake into runLoop — loop selects on EventLog wake so queued work re-enters without user input (subsumes F1 task 9); single-flight guarantee vs HandleMessageWithContext",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a.54299358-e8ca-4b6e-a5db-cc27c5f17b5b",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Wired EventLog wake into runLoop: HandleMessageWithContext joins in-flight turn (single-flight, returns active stream + appends losslessly), runTurn exit gate (FinishTurn) re-enters on same stream while pending, idle supervisor (ensureSupervisor/supervise/runContinuation) picks up queued work without user input (F5), Unregister closes done signal so supervisors exit. Added wake_test.go: 3 tests (join returns in-flight stream + exit gate folds message, supervisor continuation processes queued message, cancel releases slot). Full internal/core suite + go build green with -race.",
+      "created_at": "2026-12-11T05:30:58.490067Z",
+      "updated_at": "2026-12-11T11:20:43.290006Z"
+    },
+    {
+      "id": "45f3bce0-2d58-4794-8bf3-8e5517894f16",
+      "plan_id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "core: retire ThreadBus E — replace ToParent 'done' messages (loop.go:1296-1303) with cross-thread Event; resolve dormant ToChild direction (no producer exists — delete or route)",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a.54299358-e8ca-4b6e-a5db-cc27c5f17b5b",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "ThreadBus fully deleted per design §4.6 (both directions were dead: ToChild zero producers, ToParent zero readers — parent-learns-outcome lives on the notify path). loop.go: ThreadMessage/ThreadBus/NewThreadBus types removed, runLoop bus param dropped (both call sites updated), busIn setup + select case removed, ToParent 'done' send removed, isMainBus → isRoot := rootThreadID(threadID) == threadID (tool-def filtering now keys explicitly on root). thread_manager.go: ManagedThread.Bus field + bus creation removed. go build/vet + full go test -race ./... green; only historical comments reference ThreadBus.",
+      "created_at": "2026-12-11T05:30:58.491111Z",
+      "updated_at": "2026-12-11T11:27:11.162233Z"
+    },
+    {
+      "id": "cce6b765-4038-4b6b-9736-1fa4b685b09d",
+      "plan_id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "consumers: TUI idle/done drains (main.go:469-471, 639-648) and server handleChat (server.go:76-81) migrate to unified drain/wake API (subsumes F1 tasks 6+7)",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a.54299358-e8ca-4b6e-a5db-cc27c5f17b5b",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Consumer migration complete: server handleChat now attach-or-resume loop (hasWakeableWork → HandleMessage(\"\") until quiet; JSON path reports final state, SSE drains to close — closes F1 stranding, risk 6 documented in code); fixed runTurn entry selection (empty msg → entryContinue, eliminating phantom empty user messages on every supervisor continuation); added EventLog.Active/System.ThreadBusy/rootLog helper (DRY: 3rd logFor(rootThreadID) dedup)/hasWakeableWork; TUI keeps defensive drains (§4.7) + poll-based bgBusy observability (§4.8 risk 1 decided: poll-based, recorded in design doc). New tests: resume-folds-queue-no-phantom, idle-empty-no-op, ThreadBusy/hasWakeableWork lifecycle, supervisor-continuation phantom guard, server SSE/JSON/JSON-error-recovery — all green under -race; gofmt (incl. pre-existing broken windows in touched dirs) and go vet ./... clean.",
+      "created_at": "2026-12-11T05:30:58.49215Z",
+      "updated_at": "2026-12-11T12:49:27.637254Z"
+    },
+    {
+      "id": "4151d4af-5b3d-4b74-b352-0ef07328c6a9",
+      "plan_id": "d4b57b2a-7359-40cb-b578-528bb7a00244",
+      "title": "tests: multi-thread suite — cross-thread delivery, wake re-dispatch after error exit, no-loss under concurrent producers, join-on-drain regression, child loops no longer swallow notifications",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "internal/core/multithread_test.go added: TestCrossThreadSendDeliversAndSignalsWake, TestErrorExitReleasesSlotAndWakeRedispatchesQueuedWork, TestNoLossUnderConcurrentSendersAndDrainers (800 events, Seq 0..799 exact), TestJoinOnDrainFoldsQueuedMessageExactlyOnce (single-flight, 2 LLM calls), TestChildLoopDoesNotDrainParentNotifications. No existing tests modified; one helper (failingThenOKHandler) local to new file. gofmt/vet clean; go test -race -count=1 ./... all packages ok.",
+      "created_at": "2026-12-11T05:30:58.493301Z",
+      "updated_at": "2026-12-11T13:02:23.612965Z"
+    },
+    {
+      "id": "6b95e13a-af23-4049-ad00-b189a0dba8fa",
+      "plan_id": "80113f3e-3e9e-41d7-8fad-c4e2e2837189",
+      "title": "F2/F3 cluster: HTTP timeouts in llm.go (client Timeout + first-byte/chunk deadline), move compactThread off context.Background() (F11), recover() at 3 layers (cancel.go, runLoop top, spawn)",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "F2/F3/F11 done: 30min client Timeout + 60s per-chunk idle watchdog (cancels req ctx, reset per chunk); recover() at tool executor, turn/runTurn, spawn layers; compactThread on turn ctx w/ 5min timeout. gofmt/vet/test -race all green, multithread_test untouched. New tests: stream_watchdog_test (3), panic_recovery_test (5), compact_ctx_test.",
+      "created_at": "2026-12-11T13:25:33.727034Z",
+      "updated_at": "2026-12-11T14:13:32.331306Z"
+    },
+    {
+      "id": "2aafb325-2b71-4014-a5c6-28eceac11382",
+      "plan_id": "80113f3e-3e9e-41d7-8fad-c4e2e2837189",
+      "title": "llm.go hardening: error classification (retryable 408/429/5xx w/ Retry-After, ctx-length 400 → force compact, terminal 401/403) + bounded backoff; truncated-stream detection (scanner.Err() + [DONE] flag) (P0-2, P0-5, F1)",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "llm/errors.go APIError typed classification (408/429/5xx retryable w/ Retry-After both forms; ctx-length 400 via 11 markers → forced compactThread keepLast=10 then retry, cap 1; 401/403 terminal); sawDone+ErrTruncatedStream strict stream termination; errorBackoff() honors Retry-After capped 30s; chunk.Err = failed attempt not answer. Tests: errors_test, error_class_test, stream_watchdog updated. Gates green. Doc updated: F1/P0-2 DONE, P0-5 PARTIAL (tool json.Unmarshal args still discarded loop.go:1632+). NOTE: doc may stale-claim F11/compactThread Background — task 1 already fixed that; reconcile at final verification.",
+      "created_at": "2026-12-11T13:25:33.727837Z",
+      "updated_at": "2026-12-11T14:48:54.419493Z"
+    },
+    {
+      "id": "b90764b3-3086-41fb-be3a-1f1c7da3817b",
+      "plan_id": "80113f3e-3e9e-41d7-8fad-c4e2e2837189",
+      "title": "F4.3 slip: persist folded notification block via store.Append in foldOwnLog (loop.go:1174-1181) + regression test that notifications survive hard compaction",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "F4.3 fixed at foldOwnLog loop.go:1207-1268: notification block store.Append at 1253-1256, cross-thread at 1261-1264, interleaved with model-visible appends (store order == prompt order); no double-persist via Drain() take-all-and-clear as watermark; two stale comments updated. New test TestFoldedNotificationsPersistAcrossHardCompaction (fold_persist_test.go) — fails pre-fix, passes post-fix; asserts store, prompt, reload, exactly-once. Gates green, multithread_test untouched. Doc rows F4.3/P1-7/P2-13 still say PARTIALLY — flip at final verification.",
+      "created_at": "2026-12-11T13:25:33.728471Z",
+      "updated_at": "2026-12-11T15:06:42.969981Z"
+    },
+    {
+      "id": "3ad3be75-8108-4568-a923-0afd87f25348",
+      "plan_id": "80113f3e-3e9e-41d7-8fad-c4e2e2837189",
+      "title": "Cheap leftovers: F13 parentID[:8] guard, F7 emptyNudge cap (~3, rewrite pinned test), F9/F10 model-visible fallback for loadAgent/maxSwaps, P1-9 TUI error handler mirror done-drain",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "All 4 items done: F13 notify() threadID[:8] → shortID (thread_manager.go:356) + short_id_test.go; F7 maxEmptyNudges=3 (loop.go:30,1584-1607) → 4th empty fails turn w/ truthful count, pinned test rewritten to TestEmptyCompletionNudgesCapped (only test modified); F9/F10 swap seam (loop.go:1676-1700) → budget-exceeded \u0026 not-found now model-visible tool results w/ available-agents list, old terminal branch removed as unreachable; P1-9 TUI cmd/simplgent-tui/main.go:620-641 error handler mirrors done (drain/re-send, keeps err banner). Gates green, multithread_test untouched, no new deps.",
+      "created_at": "2026-12-11T13:25:33.72904Z",
+      "updated_at": "2026-12-11T15:24:32.223484Z"
+    },
+    {
+      "id": "019bc504-0aa8-4dbc-a536-295df8da9be2",
+      "plan_id": "80113f3e-3e9e-41d7-8fad-c4e2e2837189",
+      "title": "Remaining: F12 approval TTL, P2-11 exit-gate telemetry + no-progress watchdog, F6 timeout-bounded emit, F14 Wait() timeout, P2-13 remaining invariant tests (tool-panic, truncated-stream, F4.3, interleaving)",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "F12 approval TTL (10m auto-deny, approval_ttl_test.go); P2-11 exit-gate telemetry log + 5-min idle-turn watchdog paused during tool phase (idle_watchdog_test.go); F6 drop-oldest bounded sendEvent; F14 WaitContext with both unbounded tool-waits converted; interleave_test.go (8 senders×50, per-sender FIFO, monotonic Seq) + tool_panic_turn_test.go. Gates green.",
+      "created_at": "2026-12-11T13:25:33.729624Z",
+      "updated_at": "2026-12-11T16:14:35.645828Z"
+    },
+    {
+      "id": "dfbd1671-d7ee-4e75-b37f-ade0cc461a31",
+      "plan_id": "80113f3e-3e9e-41d7-8fad-c4e2e2837189",
+      "title": "Final verification: go build/vet/test -race ./... green, update docs/hardening-status.md statuses",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "All gates pass (gofmt clean, go build/vet OK, go test -race -count=1 ./... all 7 packages ok). docs/hardening-status.md reconciled: 13 stale rows flipped DONE (F3, F4.3, F7, F9, F10, F11, F13, P0-3, P0-4, P1-7, P1-9, P2-12, P2-13) each backed by grep evidence, stale line numbers corrected, stale \"remaining gaps\" claim removed. Only open item: P0-5 tool-arg json.Unmarshal (PARTIAL). No code changes needed.",
+      "created_at": "2026-12-11T13:25:33.730176Z",
+      "updated_at": "2026-12-11T16:31:58.679532Z"
+    },
+    {
+      "id": "d29d70b4-41a4-48f0-b70d-2784f5fd7831",
+      "plan_id": "805790d7-244a-4aae-8600-759d8118e63a",
+      "title": "F12: approval TTL (10m const, auto-deny + log + model-visible message, timer cleanup) + test",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "approvalTTL=10m const, auto-Deny + model-visible result + log on expiry, timer cleanup; approval_ttl_test.go green",
+      "created_at": "2026-12-11T15:36:40.098065Z",
+      "updated_at": "2026-12-11T16:13:03.604623Z"
+    },
+    {
+      "id": "3c9a49fd-a8a2-4206-867e-b8dcf82ab70c",
+      "plan_id": "805790d7-244a-4aae-8600-759d8118e63a",
+      "title": "F6: bounded emit (drop-oldest + log on output plane; chan type change runLoop/runTurn; leave EventLog plane untouched)",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "sendEvent now bounded drop-oldest + log; runTurn/runLoop take chan StreamEvent; EventLog input plane untouched; suite green",
+      "created_at": "2026-12-11T15:36:40.09937Z",
+      "updated_at": "2026-12-11T16:13:03.605525Z"
+    },
+    {
+      "id": "f91f4e77-d546-44f1-92d6-14ca72311aa7",
+      "plan_id": "805790d7-244a-4aae-8600-759d8118e63a",
+      "title": "P2-11: exit-gate re-entry telemetry log in runTurn + minimal idle-turn watchdog (5m, bump on emit/iteration, pause during tool phase, child ctx cancel, tripped error) + tests",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "5m idle-turn watchdog (bump on emit/model-call, paused in toolPhase, child-ctx cancel + error result) + exit-gate re-entry log line; idle_watchdog_test.go green",
+      "created_at": "2026-12-11T15:36:40.100411Z",
+      "updated_at": "2026-12-11T16:13:03.606036Z"
+    },
+    {
+      "id": "8d328fd9-4b1e-494f-8e66-e6d7347225d0",
+      "plan_id": "805790d7-244a-4aae-8600-759d8118e63a",
+      "title": "F14: ManagedThread.WaitContext(ctx) variant + convert 3 loop.go Wait sites + tests",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "WaitContext(ctx) added, Wait() delegates to it; 2 unbounded loop.go wait sites converted (do_task, await-task); wait_timeout_test.go green",
+      "created_at": "2026-12-11T15:36:40.101434Z",
+      "updated_at": "2026-12-11T16:13:03.606488Z"
+    },
+    {
+      "id": "be2662f0-4073-41af-835d-bb4bc30b5bc2",
+      "plan_id": "805790d7-244a-4aae-8600-759d8118e63a",
+      "title": "P2-13: write missing invariant tests only (cross-thread interleaving order; tool-panic turn integration) — truncated/F4.3/child-steal verified already covered",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "interleave_test.go (no-loss/per-sender FIFO/monotonic Seq) + tool_panic_turn_test.go (panic -\u003e error result, slot released); both green",
+      "created_at": "2026-12-11T15:36:40.10238Z",
+      "updated_at": "2026-12-11T16:13:03.606923Z"
+    },
+    {
+      "id": "70f9aaef-ada4-4344-b502-8707a36b590a",
+      "plan_id": "805790d7-244a-4aae-8600-759d8118e63a",
+      "title": "Gate: go build ./... \u0026\u0026 go vet ./... \u0026\u0026 go test -race -count=1 ./... ; gofmt check; report file:line",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "gofmt -l internal cmd clean; go build + go vet OK; go test -race -count=1 ./... all packages ok",
+      "created_at": "2026-12-11T15:36:40.103161Z",
+      "updated_at": "2026-12-11T16:13:03.60742Z"
+    },
+    {
+      "id": "d6a83d2a-7227-4071-9732-71c12f2bb70b",
+      "plan_id": "83f0d948-431c-4dce-b8ad-1b39e07ebc95",
+      "title": "Locate and enumerate all sub-threads of this thread (transcripts/tool-call logs)",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "26 sub-threads found in ./threads/\u003crootUUID\u003e[.\u003cchild\u003e].jsonl; storage layout documented (JSONL, dot-encoded ancestry)",
+      "created_at": "2026-12-12T02:01:53.0661Z",
+      "updated_at": "2026-12-12T02:14:15.69378Z"
+    },
+    {
+      "id": "fe2f0d41-ff19-46dc-bcdf-50cec52b507c",
+      "plan_id": "83f0d948-431c-4dce-b8ad-1b39e07ebc95",
+      "title": "Analyze explorer and coder turns for inefficiency patterns",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Reasoner found: post-compaction re-reads (57–100% of explorer post-compaction calls), oversized reports, duplicate explorer passes, compaction-hint narration fillers (~31 in one coder thread), no-op tool calls, missing gofmt/build-before-gate causing double gate runs, double verification, test-fix loops",
+      "created_at": "2026-12-12T02:01:53.066818Z",
+      "updated_at": "2026-12-12T02:21:47.934463Z"
+    },
+    {
+      "id": "02d8e23b-1c4e-4586-b7ec-e9b789ac85d1",
+      "plan_id": "83f0d948-431c-4dce-b8ad-1b39e07ebc95",
+      "title": "Draft concrete improvements to agents/explorer.md and agents/coder.md",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Draft: 4 edits each to explorer.md and coder.md; trade-offs resolved (durable pkg wording, include region-read rule, mirror example/ copies)",
+      "created_at": "2026-12-12T02:01:53.067415Z",
+      "updated_at": "2026-12-12T02:25:58.760229Z"
+    },
+    {
+      "id": "e1abc3bf-01da-470d-befa-9d6bc67e9daf",
+      "plan_id": "83f0d948-431c-4dce-b8ad-1b39e07ebc95",
+      "title": "Apply doc edits and verify consistency",
+      "status": "done",
+      "assignee_thread_id": "f9c91df9-9166-4b9b-9ab7-25b3b174da5a",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "8 edits applied: agents/explorer.md 4/4, agents/coder.md 4/4, example/agents/coder.md mirrored (byte-identical), example/agents/explorer.md E3 only (E1/E2/E4 anchors absent in divergent copy); all greps/separator checks clean",
+      "created_at": "2026-12-12T02:01:53.067985Z",
+      "updated_at": "2026-12-12T02:32:43.232851Z"
+    }
+  ]
+}

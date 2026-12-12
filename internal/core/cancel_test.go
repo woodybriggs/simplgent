@@ -32,7 +32,9 @@ func newCancelTestSystem(t *testing.T, handler http.HandlerFunc, release <-chan 
 	// Short path: unix sockets cap at ~104 bytes on macOS, and t.TempDir()
 	// paths (which embed the test name) can exceed that.
 	short, err := os.MkdirTemp("", "s")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { os.RemoveAll(short) })
 	sock := filepath.Join(short, "llm.sock")
 	ln, err := net.Listen("unix", sock)

@@ -43,7 +43,13 @@ func historyToMessages(hist []simplgent.StoredMessage, agent string) (msgs []mes
 							Arguments string `json:"arguments"`
 						} `json:"function"`
 					}
-					json.Unmarshal([]byte(p.Text), &tc)
+					// A corrupt stored tool_call part still counts as a
+					// tool call and later tool_results must still line up,
+					// so keep the row; show the raw payload as args instead
+					// of silently rendering a nameless, argless call.
+					if err := json.Unmarshal([]byte(p.Text), &tc); err != nil {
+						tc.Function.Arguments = p.Text
+					}
 					tools++
 					toolIdx[p.ID] = len(msgs)
 					msgs = append(msgs, message{
@@ -86,6 +92,7 @@ func (m *model) loadThread(threadID string) error {
 	m.threadID = threadID
 	m.err = nil
 	m.followTail = true
+	m.bgBusy = false // the busy observation belonged to the previous view
 	// Plans are keyed to the root thread; refetch for the newly viewed one.
 	m.plan, m.planTasks, m.planSrc = nil, nil, ""
 	m.refreshPlan()
@@ -102,6 +109,7 @@ func (m *model) newThread() {
 	m.turns, m.toolCalls = 0, 0
 	m.err = nil
 	m.followTail = true
+	m.bgBusy = false
 	m.plan, m.planTasks, m.planSrc = nil, nil, ""
 	m.rebuildRows()
 	m.updateViewportContent()

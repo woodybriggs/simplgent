@@ -1,0 +1,77 @@
+diff --git a/internal/core/loop.go b/internal/core/loop.go
+index 1ea216d..3ec11a7 100644
+--- a/internal/core/loop.go
++++ b/internal/core/loop.go
+@@ -8,7 +8,6 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+-	"sync"
+ 	"sync/atomic"
+ 	"time"
+ 
+@@ -86,8 +85,7 @@ type System struct {
+ 	lua                 markdown.LuaRunner
+ 	logWriter           io.Writer
+ 	threads             *ThreadManager
+-	queuedMu            sync.Mutex          // guards queued
+-	queued              map[string][]string // root thread → user messages queued while its turn runs (lossless inbox)
++	eventLogs           EventLogStore // per-thread EventLog registry (design §4.4): inbox today; notifications + cross-thread next
+ 	boards              *TaskBoard // durable per-root plan/task boards (nil = feature off)
+ 	taskClassifier      *taskClassifier // system:1 agent driving auto-compaction (nil = disabled)
+ 	compactionThreshold float64         // fraction of context window to trigger compaction hints (default 0.20)
+@@ -955,21 +953,26 @@ func (s *System) HandleMessageWithContext(ctx context.Context, userMessage strin
+ 	return events, threadID
+ }
+ 
++// logFor returns the EventLog for threadID (get-or-create, exact key).
++// Callers normalize with rootThreadID first when they mean the owning
++// conversation — the inbox paths below always do.
++func (s *System) logFor(threadID string) *EventLog {
++	return s.eventLogs.Register(threadID)
++}
++
+ // QueueMessage records a user message for a thread whose turn is already
+ // running. The inbox is lossless (messages wait in FIFO order until the
+ // thread's runLoop drains them). Keys are normalized to the root thread so
+-// a view scoped to a child and the root's loop share one inbox.
++// a view scoped to a child and the root's loop share one inbox. Storage is
++// the thread's EventLog: unbounded, never drops, never blocks the producer.
+ func (s *System) QueueMessage(threadID, text string) {
+ 	if strings.TrimSpace(text) == "" {
+ 		return
+ 	}
+-	key := rootThreadID(threadID)
+-	s.queuedMu.Lock()
+-	defer s.queuedMu.Unlock()
+-	if s.queued == nil {
+-		s.queued = make(map[string][]string)
+-	}
+-	s.queued[key] = append(s.queued[key], text)
++	s.logFor(rootThreadID(threadID)).Append(Event{
++		Kind: EventUserMessage,
++		Text: text,
++	})
+ }
+ 
+ // DrainQueued removes every message queued for the thread and returns them
+@@ -977,11 +980,14 @@ func (s *System) QueueMessage(threadID, text string) {
+ // ThreadManager.DrainNotifications: drain-all + clear. The join lives here
+ // so every consumer folds queued messages identically.
+ func (s *System) DrainQueued(threadID string) string {
+-	key := rootThreadID(threadID)
+-	s.queuedMu.Lock()
+-	defer s.queuedMu.Unlock()
+-	msgs := s.queued[key]
+-	delete(s.queued, key)
++	evs := s.logFor(rootThreadID(threadID)).DrainByKind(EventUserMessage)
++	if len(evs) == 0 {
++		return ""
++	}
++	msgs := make([]string, 0, len(evs))
++	for _, ev := range evs {
++		msgs = append(msgs, ev.Text)
++	}
+ 	return strings.Join(msgs, "\n")
+ }
+ 

@@ -1,0 +1,171 @@
+{
+  "plans": [
+    {
+      "id": "6f229f49-0220-477e-b1bf-5cbc02c2af94",
+      "title": "Active thread queued message enhancement",
+      "owner_thread_id": "c3867479-6604-4129-8d16-3c8f87e95b10",
+      "status": "active",
+      "created_at": "2026-12-10T13:10:56.200404Z",
+      "updated_at": "2026-12-10T13:10:56.200404Z"
+    },
+    {
+      "id": "43efb047-7ef1-4860-a4a0-b1eae2f4dda4",
+      "title": "simplgent: queue messages to active thread mid-turn",
+      "owner_thread_id": "c3867479-6604-4129-8d16-3c8f87e95b10",
+      "status": "active",
+      "created_at": "2026-12-10T14:25:07.401357Z",
+      "updated_at": "2026-12-10T14:25:07.401357Z"
+    },
+    {
+      "id": "ef34be44-58c4-4094-aba4-16698400332a",
+      "title": "Queued messages: polish \u0026 hardening",
+      "owner_thread_id": "c3867479-6604-4129-8d16-3c8f87e95b10",
+      "status": "active",
+      "created_at": "2026-12-10T14:37:22.347599Z",
+      "updated_at": "2026-12-10T14:37:22.347599Z"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "f168c6cf-71e2-4c64-986c-c7450c9fa46f",
+      "plan_id": "6f229f49-0220-477e-b1bf-5cbc02c2af94",
+      "title": "Explore codebase to understand thread loop and message flow",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Explorer produced full architecture report: runLoop in internal/core/loop.go (head drain at ~1022, exit at 1249), TUI Enter guard at main.go:446, no existing user-message queue.",
+      "created_at": "2026-12-10T13:10:56.202333Z",
+      "updated_at": "2026-12-10T13:29:58.197921Z"
+    },
+    {
+      "id": "5d18c519-7a62-41fe-8264-2db25f3ea2df",
+      "plan_id": "6f229f49-0220-477e-b1bf-5cbc02c2af94",
+      "title": "Design message queueing enhancement for active thread",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Design: per-thread inbox on System (map+mutex) with QueueMessage/DrainQueued; inject at runLoop head alongside DrainNotifications and before final return (continue for next turn); TUI Enter enqueues while streaming.",
+      "created_at": "2026-12-10T13:10:56.203695Z",
+      "updated_at": "2026-12-10T13:29:58.199986Z"
+    },
+    {
+      "id": "92967b4f-72fd-4f94-81c4-eeed7b60678c",
+      "plan_id": "6f229f49-0220-477e-b1bf-5cbc02c2af94",
+      "title": "Implement queued message collection + concat + next turn",
+      "status": "done",
+      "assignee_thread_id": "c3867479-6604-4129-8d16-3c8f87e95b10",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Coded: lossless per-thread inbox (QueueMessage/DrainQueued/injectQueued) in internal/core/loop.go; loop-head + final-path injection with turn_end/done split; TUI Enter queues while streaming, done-handler drains \u0026 restarts; new inbox_test.go (7 tests).",
+      "created_at": "2026-12-10T13:10:56.204637Z",
+      "updated_at": "2026-12-10T14:35:06.240054Z"
+    },
+    {
+      "id": "55ae6445-26d0-406c-9833-e5c68fbc38e1",
+      "plan_id": "6f229f49-0220-477e-b1bf-5cbc02c2af94",
+      "title": "Test and verify the enhancement",
+      "status": "done",
+      "assignee_thread_id": "c3867479-6604-4129-8d16-3c8f87e95b10.31a1ab53-b6e3-4146-9fbc-5f93f3ec4ebd",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "go build/vet pass; go test ./... all green incl. -race queue tests (7/7) and two runLoop integration tests.",
+      "created_at": "2026-12-10T13:10:56.205192Z",
+      "updated_at": "2026-12-10T14:35:06.242229Z"
+    },
+    {
+      "id": "3f1e3053-4f8a-4371-8150-cbbc09c4276e",
+      "plan_id": "43efb047-7ef1-4860-a4a0-b1eae2f4dda4",
+      "title": "Core inbox: System.queuedMu + queued map[string][]string; QueueMessage skips blank, keys via rootThreadID; DrainQueued returns joined string, drain-all+clear",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "System.queued inbox + QueueMessage/DrainQueued(root-normalized, joined-string) + injectQueued helper in loop.go ~955-1001",
+      "created_at": "2026-12-10T14:25:07.403208Z",
+      "updated_at": "2026-12-10T14:33:29.12819Z"
+    },
+    {
+      "id": "aa26511b-f041-45b0-b548-6458273558ee",
+      "plan_id": "43efb047-7ef1-4860-a4a0-b1eae2f4dda4",
+      "title": "runLoop: loop-head injection after DrainNotifications gated isMainBus; final path before emit done gated isMainBus; injectQueued helper persists+appends; final path emits NEW turn_end then continue; done only on real exit",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Loop-head injection ~1081-1087 gated isMainBus; final-path ~1298-1308 emits turn_end then continue; done only on real exit",
+      "created_at": "2026-12-10T14:25:07.404914Z",
+      "updated_at": "2026-12-10T14:33:29.129979Z"
+    },
+    {
+      "id": "976a7c16-b200-4b0f-8f31-6387f2a4c28f",
+      "plan_id": "43efb047-7ef1-4860-a4a0-b1eae2f4dda4",
+      "title": "TUI: Enter streaming branch queues+appends+keeps streaming; handleEvent turn_end marks done keeps streaming; done handler drains queue -\u003e endTurn+sendMessage else endTurn; non-streaming Enter folds leftover queue into text; footer enter hint send/queue",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "main.go: Enter streaming queue branch ~453-462; turn_end + done-drain-restart in handleEvent ~608-632; non-streaming leftover join ~469-471; footer enter hint",
+      "created_at": "2026-12-10T14:25:07.406123Z",
+      "updated_at": "2026-12-10T14:33:29.130904Z"
+    },
+    {
+      "id": "f1dbfa4d-b9ae-4b41-a432-a79a7ae7439f",
+      "plan_id": "43efb047-7ef1-4860-a4a0-b1eae2f4dda4",
+      "title": "Tests inbox_test.go: primitive (FIFO join, clear, isolation, root normalize, blank, race) + integration via newCancelTestSystem (queue-before-start injected into first request; queue-mid-turn -\u003e turn_end then done, history order)",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "All 7 tests pass with -race; full go test ./... green",
+      "created_at": "2026-12-10T14:25:07.408045Z",
+      "updated_at": "2026-12-10T14:34:03.703806Z"
+    },
+    {
+      "id": "d1cd2ea3-ee2f-4c2b-a1b9-173ee03ec1cd",
+      "plan_id": "43efb047-7ef1-4860-a4a0-b1eae2f4dda4",
+      "title": "Verify go build/vet/test ./...; report files+line refs, done/streaming decision, results",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "go build ./..., go vet ./..., go test ./... all green; final report delivered",
+      "created_at": "2026-12-10T14:25:07.411681Z",
+      "updated_at": "2026-12-10T14:34:12.3574Z"
+    },
+    {
+      "id": "da9c50ec-9a3d-42f9-8fa4-41d34957bf25",
+      "plan_id": "ef34be44-58c4-4094-aba4-16698400332a",
+      "title": "Harden edge cases: cancel/error paths, queue persistence on resume, ESC + queue interplay",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-10T14:37:22.348129Z",
+      "updated_at": "2026-12-10T14:37:22.348129Z"
+    },
+    {
+      "id": "276a625a-6445-48ed-a74c-7525ad0b3a94",
+      "plan_id": "ef34be44-58c4-4094-aba4-16698400332a",
+      "title": "UI polish: queued-message badge/indicator, queue count in status footer",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-10T14:37:22.348462Z",
+      "updated_at": "2026-12-10T14:37:22.348462Z"
+    },
+    {
+      "id": "0c298354-6d21-41f4-b22f-3f4ea91dd38c",
+      "plan_id": "ef34be44-58c4-4094-aba4-16698400332a",
+      "title": "Update docs (README/CHANGELOG) for queue feature",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-10T14:37:22.348767Z",
+      "updated_at": "2026-12-10T14:37:22.348767Z"
+    },
+    {
+      "id": "0a9c3b9a-0298-4ca2-af60-32ae1ef4c085",
+      "plan_id": "ef34be44-58c4-4094-aba4-16698400332a",
+      "title": "Manual E2E verification in the running TUI",
+      "status": "pending",
+      "attempts": 0,
+      "max_retries": 0,
+      "created_at": "2026-12-10T14:37:22.349078Z",
+      "updated_at": "2026-12-10T14:37:22.349078Z"
+    }
+  ]
+}

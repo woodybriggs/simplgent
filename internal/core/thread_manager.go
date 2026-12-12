@@ -2,7 +2,9 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,12 +27,11 @@ type ThreadResult struct {
 // ManagedThread represents a running or completed thread with its event stream.
 type ManagedThread struct {
 	ID           string
-	ParentID     string       // empty for root threads
-	Agent        string       // agent name
+	ParentID     string // empty for root threads
+	Agent        string // agent name
 	Status       ThreadStatus
 	Events       <-chan StreamEvent
-	Bus          *ThreadBus   // for parent→child communication; nil for root threads
-	eventsActive atomic.Bool  // when false, runLoop skips emitting events
+	eventsActive atomic.Bool // when false, runLoop skips emitting events
 	result       ThreadResult
 	cancel       context.CancelFunc
 	done         chan struct{} // closed when thread finishes
@@ -44,8 +45,23 @@ func (mt *ManagedThread) ActivateEvents() {
 
 // Wait blocks until the thread completes and returns its result.
 func (mt *ManagedThread) Wait() ThreadResult {
-	<-mt.done
-	return mt.result
+	res, _ := mt.WaitContext(context.Background())
+	return res
+}
+
+// WaitContext blocks until the thread completes or ctx is done, whichever
+// comes first (F14): a thread that never finishes no longer wedges its
+// caller. On expiry it returns a zero ThreadResult and an error wrapping
+// ctx.Err(); the thread itself keeps running — the caller decides whether
+// to cancel it (e.g. via ThreadManager.Cancel). Wait() is the background
+// context special case, kept so existing callers are unchanged.
+func (mt *ManagedThread) WaitContext(ctx context.Context) (ThreadResult, error) {
+	select {
+	case <-mt.done:
+		return mt.result, nil
+	case <-ctx.Done():
+		return ThreadResult{}, fmt.Errorf("waiting for thread %s: %w", mt.ID, ctx.Err())
+	}
 }
 
 // Cancel requests cancellation of the thread.
@@ -66,6 +82,7 @@ type Notification struct {
 type ThreadManager struct {
 	mu            sync.RWMutex
 	threads       map[string]*ManagedThread
+	logs          *EventLogStore // shared per-thread EventLog registry (design §4.4)
 	notifications chan Notification
 	system        *System
 }
@@ -74,14 +91,10 @@ type ThreadManager struct {
 func NewThreadManager(s *System) *ThreadManager {
 	return &ThreadManager{
 		threads:       make(map[string]*ManagedThread),
+		logs:          &s.eventLogs,
 		notifications: make(chan Notification, 64),
 		system:        s,
 	}
-}
-
-// Notifications returns the channel to receive background thread notifications.
-func (tm *ThreadManager) Notifications() <-chan Notification {
-	return tm.notifications
 }
 
 // Spawn starts a new root thread (no parent bus).
@@ -112,22 +125,54 @@ func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string, emitE
 	}
 	mt.eventsActive.Store(emitEvents)
 
-	// Create a bus for child threads so the parent can send context.
-	if parentID != "" {
-		mt.Bus = NewThreadBus()
-	}
+	// Register the thread's EventLog up front (exact key, design §4.4): a
+	// Send arriving before the loop's first drain parks losslessly instead
+	// of failing, and the loop drains the same log from its first iteration.
+	tm.logFor(threadID)
 
 	tm.mu.Lock()
 	tm.threads[threadID] = mt
 	tm.mu.Unlock()
 
-	tm.system.logMsg("[THREAD] spawned %s (agent=%s, parent=%s)", threadID[:8], agentName, parentID[:8])
+	// shortID, not [:8]: Spawn (root) passes parentID "" and slicing it
+	// panicked before the goroutine ever started (F13).
+	tm.system.logMsg("[THREAD] spawned %s (agent=%s, parent=%s)", shortID(threadID), agentName, shortID(parentID))
 
 	go func() {
 		defer close(mt.done)
 		defer close(events)
 
-		content, err := tm.system.runLoop(ctx, task, threadID, events, mt.Bus, &mt.eventsActive, agentName)
+		// Panic containment (F3/P0-4): whatever panics in this goroutine —
+		// the child's loop or its bookkeeping — is logged and converted
+		// into a finished thread state, so the parent's await/stop paths
+		// see a stopped thread with an error result instead of wedging on
+		// a Status that never leaves "running". Registered before the body
+		// runs so it unwinds last, after any lock held by the tail below.
+		defer func() {
+			r := recover()
+			if r == nil {
+				return
+			}
+			stack := make([]byte, 64<<10)
+			stack = stack[:runtime.Stack(stack, false)]
+			tm.system.logMsg("[THREAD] panic in %s: %v %s", shortID(threadID), r, stack)
+			panicked := fmt.Errorf("panic: %v", r)
+			tm.logs.Unregister(threadID)
+			tm.mu.Lock()
+			mt.Status = StatusStopped
+			mt.result = ThreadResult{Error: panicked}
+			tm.mu.Unlock()
+			tm.notify(parentID, threadID, agentName, fmt.Sprintf("failed: %v", panicked))
+		}()
+
+		content, err := tm.system.runLoop(ctx, task, threadID, events, &mt.eventsActive, entryNew, agentName)
+
+		// The managed thread's log dies with it — a Send to a finished
+		// thread fails loudly instead of parking events nobody drains.
+		// HandleMessage roots never enter tm.threads, so their logs stay
+		// process-lifetime (design §4.4). Unregistered before taking tm.mu
+		// so no path nests tm.mu around the store lock (lock-order safety).
+		tm.logs.Unregister(threadID)
 
 		tm.mu.Lock()
 		defer tm.mu.Unlock()
@@ -164,6 +209,59 @@ func (tm *ThreadManager) Get(id string) (*ManagedThread, bool) {
 	defer tm.mu.RUnlock()
 	mt, ok := tm.threads[id]
 	return mt, ok
+}
+
+// logFor returns the EventLog for threadID (get-or-create, exact key).
+// Normalization is the caller's job: inbox/notify paths pass
+// rootThreadID(threadID) so a child view and its root share one log;
+// spawn passes the thread's own ID so each loop drains its own log
+// (design §4.4 keying rules).
+func (tm *ThreadManager) logFor(threadID string) *EventLog {
+	return tm.logs.Register(threadID)
+}
+
+// ErrThreadNotFound is returned by Send when the target thread has no
+// registered EventLog: it was never registered, or its managed thread
+// has finished and the log was unregistered on close.
+var ErrThreadNotFound = errors.New("thread not found")
+
+// Send delivers ev to toThreadID's EventLog — the cross-thread routing
+// API that replaces ThreadBus (design §4.4). Keys are exact: Send does
+// no normalization, so producers that mean "the owning conversation"
+// normalize with rootThreadID before calling (notify →
+// rootThreadID(parentID), etc.).
+//
+// Send fails loudly with ErrThreadNotFound when the target cannot
+// receive: never registered, or closed (its log is unregistered when the
+// managed thread finishes). A send racing an unregister appends to an
+// orphaned log that is simply garbage-collected; that window is accepted
+// (design §4.4).
+//
+// Lazy creation: a Send to a registered-but-never-started thread parks
+// the event losslessly until that thread's loop starts draining (design
+// §4.4) — spawn and HandleMessageWithContext register the log up front,
+// so this fallback only covers threads registered without a log yet.
+//
+// Lock order: the store lock and tm.mu are never held nested — Get,
+// then RLock, then Register — so Send composes safely with spawn's
+// unregister-then-Lock sequence.
+func (tm *ThreadManager) Send(toThreadID string, ev Event) error {
+	if log := tm.logs.Get(toThreadID); log != nil {
+		log.Append(ev)
+		return nil
+	}
+	// No log yet: only a live registered thread may receive — the event
+	// parks losslessly until that thread's loop starts draining. A stopped
+	// or unknown target fails loudly instead of silently dropping.
+	tm.mu.RLock()
+	mt, ok := tm.threads[toThreadID]
+	running := ok && mt.Status == StatusRunning
+	tm.mu.RUnlock()
+	if !running {
+		return fmt.Errorf("%w: %s", ErrThreadNotFound, toThreadID)
+	}
+	tm.logs.Register(toThreadID).Append(ev)
+	return nil
 }
 
 // All returns all tracked threads.
@@ -263,35 +361,40 @@ func (tm *ThreadManager) Cleanup(keepMost int) {
 	}
 }
 
-// notify sends a notification if the thread has a parent (root threads don't need notifications).
+// notify records a completion notification on the parent's per-thread
+// EventLog (design §4.4: notifications are written root-keyed, lossless —
+// no cap, no drop-on-full like the old global channel).
 func (tm *ThreadManager) notify(parentID, threadID, agent string, message string) {
 	if parentID == "" {
 		return // root threads have no parent to notify
 	}
-	n := Notification{
-		ThreadID: threadID,
-		Agent:    agent,
-		Message:  message,
-	}
-	tm.system.logMsg("[THREAD] notification: %s (%s): %s", threadID[:8], agent, truncate(message, 100))
-	select {
-	case tm.notifications <- n:
-	default:
-		// channel full — drop notification rather than block
-	}
+	tm.system.logMsg("[THREAD] notification: %s (%s): %s", shortID(threadID), agent, truncate(message, 100))
+	tm.system.rootLog(parentID).Append(Event{
+		Kind: EventNotification,
+		Notif: &Notification{
+			ThreadID: threadID,
+			Agent:    agent,
+			Message:  message,
+		},
+	})
 }
 
-// DrainNotifications returns all pending notifications (non-blocking).
-func (tm *ThreadManager) DrainNotifications() []Notification {
-	var notifs []Notification
-	for {
-		select {
-		case n := <-tm.notifications:
-			notifs = append(notifs, n)
-		default:
-			return notifs
+// DrainNotifications removes and returns every pending notification for
+// threadID's own exact-key log (design §4.4: each loop drains its own log;
+// notifications are written root-keyed, so a child log never contains the
+// root's notifications — keying alone fixes child-stealing, F4.2).
+func (tm *ThreadManager) DrainNotifications(threadID string) []Notification {
+	evs := tm.logs.Register(threadID).DrainByKind(EventNotification)
+	if len(evs) == 0 {
+		return nil
+	}
+	notifs := make([]Notification, 0, len(evs))
+	for _, ev := range evs {
+		if ev.Notif != nil {
+			notifs = append(notifs, *ev.Notif)
 		}
 	}
+	return notifs
 }
 
 // String returns a human-readable summary of all threads.

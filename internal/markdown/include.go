@@ -71,7 +71,7 @@ func (r *Resolver) resolve(body string, baseDir string, depth int) (string, erro
 	for _, loc := range directiveRe.FindAllStringSubmatchIndex(body, -1) {
 		// Skip directives wrapped in backticks (`![[...]]`).
 		if loc[0] > 0 && body[loc[0]-1] == '`' && loc[1] < len(body) && body[loc[1]] == '`' {
-			out.WriteString(body[lastEnd:loc[1]+1]) // emit backtick-wrapped text as literal
+			out.WriteString(body[lastEnd : loc[1]+1]) // emit backtick-wrapped text as literal
 			lastEnd = loc[1] + 1
 			continue
 		}

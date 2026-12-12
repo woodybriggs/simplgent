@@ -55,15 +55,34 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		var last string
-		for event := range events {
-			if event.Type == "text" {
-				last += event.Content
+		// JSON fallback: accumulate every stream's text and report an error
+		// only if the final state still holds one — a bounded retry or a
+		// resumed turn may have recovered after an earlier error event.
+		var last, errMsg string
+		for {
+			for event := range events {
+				if event.Type == "text" {
+					last += event.Content
+					errMsg = "" // a later attempt recovered
+				}
+				if event.Type == "error" {
+					errMsg = event.Error
+				}
 			}
-			if event.Type == "error" {
-				writeJSON(w, http.StatusInternalServerError, MessageResponse{Error: event.Error, ThreadID: threadID})
-				return
+			// Stream closed. Attach-or-resume while the root still has
+			// queued events or a turn in flight (design §4.7): work must not
+			// be stranded after a dead turn (F1). HandleMessage("") joins an
+			// active turn — its events flow into this response until close,
+			// a shared stream (risk 6) — or starts an entry-continue turn
+			// that folds the log.
+			if !s.system.hasWakeableWork(threadID) {
+				break
 			}
+			events, _ = s.system.HandleMessage("", threadID)
+		}
+		if errMsg != "" {
+			writeJSON(w, http.StatusInternalServerError, MessageResponse{Error: errMsg, ThreadID: threadID})
+			return
 		}
 		writeJSON(w, http.StatusOK, MessageResponse{ThreadID: threadID, Response: last})
 		return
@@ -73,10 +92,20 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	for event := range events {
-		data, _ := json.Marshal(event)
-		fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Type, string(data))
-		flusher.Flush()
+	// SSE: forward every stream until the root goes quiet. Draining to close
+	// (instead of returning on the first error event) keeps this response
+	// attached through bounded retries and exit-gate re-entries — and never
+	// abandons a channel the turn still writes to.
+	for {
+		for event := range events {
+			data, _ := json.Marshal(event)
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Type, string(data))
+			flusher.Flush()
+		}
+		if !s.system.hasWakeableWork(threadID) {
+			return
+		}
+		events, _ = s.system.HandleMessage("", threadID)
 	}
 }
 

@@ -1,4 +1,16 @@
-.*
-threads/
-logs/
+# OS / editor noise — explicit rules instead of a catch-all `.*`,
+# which previously blocked .github/ (and any other dot-directory) from
+# ever being added.
+.DS_Store
+.vscode/
+.idea/
+
+# Build output (make build → bin/, plus stray root-level binaries).
 bin/
+run-tool
+
+# Logs and thread-store conversation histories. The *.tasks.json plan
+# boards alongside them stay committable (nothing under threads/ is
+# tracked today; only the *.jsonl histories are runtime logs).
+logs/
+*.jsonl

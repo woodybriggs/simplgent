@@ -292,6 +292,12 @@ type model struct {
 
 	cancel context.CancelFunc // stops the running turn; nil when idle
 
+	// Poll-based turn observability (design §4.8 risk 1): a supervisor
+	// continuation runs with no stream attached to this view — set while the
+	// viewed root is busy and we are idle, cleared when it goes quiet (which
+	// triggers a history reload to pick up the continuation's output).
+	bgBusy bool
+
 	approvals []simplgent.ApprovalRequest // tool calls waiting on the user, oldest first
 
 	// thread picker (ctrl+r)
@@ -369,6 +375,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pollMsg:
 		m.refreshSidebar()
 		m.refreshApprovals()
+		m.observeBackgroundTurn()
 		return m, pollLater(m.system)
 
 	case tea.KeyMsg:
@@ -612,7 +619,26 @@ func (m *model) handleEvent(ev simplgent.StreamEvent) {
 		m.messages = append(m.messages, message{role: "swap", content: ev.Agent, done: true})
 	case "error":
 		m.err = fmt.Errorf("%s", ev.Error)
-		m.endTurn()
+		// Close the in-flight answer (same turn-end hygiene as turn_end/done)
+		// so a failed turn doesn't leave a spinner running after the stream
+		// closes, then mirror the done handler's drain/re-send (P1-9): a
+		// failed turn must not strand queued user messages. The drain races
+		// the exit gate/supervisor exactly as in done — whichever wins, the
+		// loser sees an empty inbox and no message is lost (a message
+		// re-queued by a losing BeginTurn is folded by the gate).
+		if n := len(m.messages); n > 0 {
+			m.messages[n-1].done = true
+		}
+		if q := m.system.DrainQueued(m.threadID); q != "" {
+			m.endTurn() // release the failed turn's context
+			m.sendMessage(q)
+			m.streaming = true
+			m.started = time.Now()
+			m.turns++
+			m.followTail = true
+		} else {
+			m.endTurn()
+		}
 	case "canceled":
 		for i := range m.messages {
 			if m.messages[i].role == "thinking" && !m.messages[i].done {
@@ -632,10 +658,11 @@ func (m *model) handleEvent(ev simplgent.StreamEvent) {
 		if n := len(m.messages); n > 0 {
 			m.messages[n-1].done = true
 		}
-		// done is emitted only when the loop has really exited. If the
-		// inbox still holds messages (queued after the loop's final check),
-		// start the next turn now — the old loop is gone, so a fresh
-		// HandleMessage cannot race it.
+		// Defensive fallback (design §4.7): the exit gate and the wake
+		// supervisor normally claim queued messages, so this drain races
+		// them — whichever wins, the loser sees an empty inbox and no
+		// message is lost. done may also be followed by turn_end (an
+		// exit-gate re-entry), which the stream reader already handles.
 		if q := m.system.DrainQueued(m.threadID); q != "" {
 			m.endTurn() // release the finished turn's context
 			m.sendMessage(q)
@@ -645,6 +672,27 @@ func (m *model) handleEvent(ev simplgent.StreamEvent) {
 			m.followTail = true
 		} else {
 			m.endTurn()
+		}
+	}
+}
+
+// observeBackgroundTurn is the poll-based half of single-flight
+// observability (design §4.8 risk 1): a supervisor continuation runs with
+// no stream attached to this view, so while the viewed root is busy and we
+// are not streaming, remember it; when the root goes quiet, reload the
+// history to pick up the continuation's persisted output.
+func (m *model) observeBackgroundTurn() {
+	if m.threadID == "" {
+		return
+	}
+	busy := m.system.ThreadBusy(m.threadID)
+	switch {
+	case busy && !m.streaming:
+		m.bgBusy = true
+	case !busy && m.bgBusy && !m.streaming:
+		m.bgBusy = false
+		if err := m.loadThread(m.threadID); err != nil {
+			m.err = err
 		}
 	}
 }

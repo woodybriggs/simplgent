@@ -1,0 +1,70 @@
+{
+  "plans": [
+    {
+      "id": "4c19bc2a-34f5-41fc-8a1f-68300fb8c6b6",
+      "title": "Add CI and fix blocking landmines",
+      "owner_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "status": "active",
+      "created_at": "2026-12-12T02:51:21.721021Z",
+      "updated_at": "2026-12-12T02:51:21.721021Z"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "2d711ac0-2ddc-43a4-a9b3-3311d4e01ec1",
+      "plan_id": "4c19bc2a-34f5-41fc-8a1f-68300fb8c6b6",
+      "title": "Fix .gitignore: replace catch-all `.*` with explicit entries; ignore threads/ logs, bin/, run-tool, *.jsonl",
+      "status": "done",
+      "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": ".gitignore rewritten: `.*` catch-all replaced with explicit rules; `*.jsonl` ignored, threads/*.tasks.json left addable (nothing tracked was affected)",
+      "created_at": "2026-12-12T02:51:21.721509Z",
+      "updated_at": "2026-12-12T02:55:36.835492Z"
+    },
+    {
+      "id": "8025ee46-dc3c-4e2c-adbd-a32fe717a318",
+      "plan_id": "4c19bc2a-34f5-41fc-8a1f-68300fb8c6b6",
+      "title": "Widen test target in Makefile and verify full suite passes with -race",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Makefile test target now ./...; full suite passes: go vet clean, go test -race all ok including cmd/simplgent-tui (plan_test.go now runs)",
+      "created_at": "2026-12-12T02:51:21.721873Z",
+      "updated_at": "2026-12-12T02:55:36.839247Z"
+    },
+    {
+      "id": "a6f79963-9d91-4bb0-bab8-630cc8190bb7",
+      "plan_id": "4c19bc2a-34f5-41fc-8a1f-68300fb8c6b6",
+      "title": "Add .github/workflows/ci.yml (go vet + go test)",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "ci.yml added (18 lines, push+PR, checkout@v4, setup-go@v5 go-version-file, vet + race tests); git check-ignore confirms it's addable",
+      "created_at": "2026-12-12T02:51:21.722657Z",
+      "updated_at": "2026-12-12T02:55:36.840366Z"
+    },
+    {
+      "id": "28b77dcd-42ba-4c5a-8e75-113a4e065995",
+      "plan_id": "4c19bc2a-34f5-41fc-8a1f-68300fb8c6b6",
+      "title": "Untrack committed artifacts: run-tool binary and threads/*.jsonl (keep on disk)",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "run-tool untracked via git rm --cached (staged D, file kept on disk); no threads/*.jsonl were tracked",
+      "created_at": "2026-12-12T02:51:21.723005Z",
+      "updated_at": "2026-12-12T02:55:36.841159Z"
+    },
+    {
+      "id": "c6ba3287-9072-4608-802d-7fc1f883989e",
+      "plan_id": "4c19bc2a-34f5-41fc-8a1f-68300fb8c6b6",
+      "title": "Final verification: git status clean, CI workflow valid, tests green",
+      "status": "done",
+      "attempts": 0,
+      "max_retries": 0,
+      "result_summary": "Verified: vet clean, full race suite green, workflow addable. Working tree also contains many pre-existing unrelated changes left untouched",
+      "created_at": "2026-12-12T02:51:21.723268Z",
+      "updated_at": "2026-12-12T02:55:36.841869Z"
+    }
+  ]
+}

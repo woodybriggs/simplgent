@@ -23,7 +23,9 @@ func startLLMServer(t *testing.T, text string) string {
 	// Short path: unix sockets cap at ~104 bytes on macOS, and t.TempDir()
 	// paths (which embed the test name) can exceed that.
 	short, err := os.MkdirTemp("", "s")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { os.RemoveAll(short) })
 	sockPath := filepath.Join(short, "test.llm.sock")
 
@@ -280,20 +282,33 @@ func TestNotificationOnCompletion(t *testing.T) {
 		true,
 	)
 
-	// Wait a bit for the goroutine to finish and send notification.
-	select {
-	case n := <-s.threads.Notifications():
-		if n.ThreadID != childID {
-			t.Fatalf("notification thread ID: got %q, want %q", n.ThreadID, childID)
+	// The notification lands on the parent's root-keyed EventLog; poll-drain
+	// until the child goroutine finishes and notify() records it.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		notifs := s.threads.DrainNotifications(parentID)
+		if len(notifs) > 0 {
+			n := notifs[0]
+			if n.ThreadID != childID {
+				t.Fatalf("notification thread ID: got %q, want %q", n.ThreadID, childID)
+			}
+			if n.Agent != "explorer" {
+				t.Fatalf("notification agent: got %q, want %q", n.Agent, "explorer")
+			}
+			if n.Message == "" {
+				t.Fatal("notification message should not be empty")
+			}
+			break
 		}
-		if n.Agent != "explorer" {
-			t.Fatalf("notification agent: got %q, want %q", n.Agent, "explorer")
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for notification")
 		}
-		if n.Message == "" {
-			t.Fatal("notification message should not be empty")
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("timed out waiting for notification")
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Notifications are written root-keyed; the child's own log must stay empty.
+	if got := s.threads.DrainNotifications(childID); len(got) != 0 {
+		t.Fatalf("child log stole notifications: %+v", got)
 	}
 }
 

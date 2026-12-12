@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -127,7 +128,7 @@ func TestMaybeAutoCompact_Gating(t *testing.T) {
 
 	// Below threshold: no classification, messages unchanged.
 	msgs := []llm.Message{{Role: "user", Content: "hi"}}
-	out := s.maybeAutoCompact(threadID, "first", "any", "task", "msg", 1000, msgs)
+	out := s.maybeAutoCompact(context.Background(), threadID, "first", "any", "task", "msg", 1000, msgs)
 	if len(out) != 1 {
 		t.Errorf("below threshold: got %d messages, want 1", len(out))
 	}
@@ -135,7 +136,7 @@ func TestMaybeAutoCompact_Gating(t *testing.T) {
 	// Above threshold + classifier says complete: compaction attempted.
 	// ChatStream fails (no chat endpoint on this socket) → error path returns
 	// original messages.
-	out2 := s.maybeAutoCompact(threadID, "first", "any", "task", "msg", 30000, msgs)
+	out2 := s.maybeAutoCompact(context.Background(), threadID, "first", "any", "task", "msg", 30000, msgs)
 	if len(out2) != 1 {
 		t.Errorf("above threshold, chat fails: got %d messages, want 1 (original)", len(out2))
 	}
@@ -144,7 +145,7 @@ func TestMaybeAutoCompact_Gating(t *testing.T) {
 func TestMaybeAutoCompact_NoClassifierSkips(t *testing.T) {
 	s := &System{logWriter: os.Stderr}
 	msgs := []llm.Message{{Role: "user", Content: "hi"}}
-	out := s.maybeAutoCompact("t", "first", "any", "task", "msg", 999999, msgs)
+	out := s.maybeAutoCompact(context.Background(), "t", "first", "any", "task", "msg", 999999, msgs)
 	if len(out) != 1 {
 		t.Errorf("got %d messages, want 1", len(out))
 	}

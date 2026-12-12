@@ -46,8 +46,8 @@ type ApprovalFunc func(toolName string, risk RiskLevel, command string) bool
 
 // BashGatekeeper gates bash tool calls based on command classification and policy.
 type BashGatekeeper struct {
-	Policy   *BashPolicy
-	Approve  ApprovalFunc // called when action is "prompt"
+	Policy  *BashPolicy
+	Approve ApprovalFunc // called when action is "prompt"
 }
 
 // CheckToolCall classifies the command and maps its risk through the policy.

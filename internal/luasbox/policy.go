@@ -39,5 +39,5 @@ type Gatekeeper interface {
 // human-in-the-loop gating.
 type AutoApprover struct{}
 
-func (AutoApprover) ApproveModule(name string) bool           { return true }
+func (AutoApprover) ApproveModule(name string) bool              { return true }
 func (AutoApprover) ApproveCall(name string, args []string) bool { return true }

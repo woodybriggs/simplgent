@@ -39,16 +39,16 @@ func emptyHandler(t *testing.T, responses []string) (http.HandlerFunc, func() in
 		sse(w, "[DONE]")
 	}
 	return handler, func() int {
-		mu.Lock()
-		defer mu.Unlock()
-		return n
-	}, func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		out := make([]string, len(bodies))
-		copy(out, bodies)
-		return out
-	}
+			mu.Lock()
+			defer mu.Unlock()
+			return n
+		}, func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			out := make([]string, len(bodies))
+			copy(out, bodies)
+			return out
+		}
 }
 
 // TestEmptyCompletionRetried verifies that a completion with neither text nor
@@ -97,32 +97,28 @@ func TestEmptyCompletionRetried(t *testing.T) {
 	}
 }
 
-// TestEmptyCompletionNudgesUntilNonEmpty verifies that there is no retry
-// budget: every empty completion injects the follow-up nudge and the loop
-// keeps going until a non-empty response arrives. Three empties in a row must
-// produce four model calls, a nudge in requests 2-4, no error event, and a
-// final "recovered" answer persisted as the only assistant message.
-func TestEmptyCompletionNudgesUntilNonEmpty(t *testing.T) {
+// TestEmptyCompletionNudgesCapped verifies the F7 nudge budget: at most
+// maxEmptyNudges (3) follow-up nudges are injected for consecutive empty
+// completions, and a further empty response fails the turn with a clear
+// error instead of nudging forever. Four empties must produce four model
+// calls, a nudge in requests 2-4, an error event naming the count, and no
+// persisted assistant message (a failed turn persists nothing).
+func TestEmptyCompletionNudgesCapped(t *testing.T) {
 	empty := `{"choices":[{"delta":{"role":"assistant","content":""}}]}`
 	handler, calls, bodies := emptyHandler(t, []string{
 		empty,
 		empty,
 		empty,
-		`{"choices":[{"delta":{"content":"recovered"}}]}`,
+		empty,
 	})
 	s := newCancelTestSystem(t, handler, nil)
 
 	events, tid := s.HandleMessage("go", "")
-	seen := waitFor(t, events, "done")
+	seen := waitFor(t, events, "error")
 	waitClosed(t, events)
 
-	for _, ev := range seen {
-		if ev.Type == "error" {
-			t.Errorf("unexpected error event: %s", ev.Error)
-		}
-	}
 	if got, want := calls(), 4; got != want {
-		t.Errorf("model calls = %d, want %d (3 empties + 1 recovery)", got, want)
+		t.Errorf("model calls = %d, want %d (3 nudged empties + 1 empty that trips the budget)", got, want)
 	}
 	reqs := bodies()
 	if len(reqs) != 4 {
@@ -137,18 +133,24 @@ func TestEmptyCompletionNudgesUntilNonEmpty(t *testing.T) {
 		t.Errorf("first request unexpectedly contains the forced-turn nudge")
 	}
 
+	var errMsg string
+	for _, ev := range seen {
+		if ev.Type == "error" {
+			errMsg = ev.Error
+		}
+	}
+	if !strings.Contains(errMsg, "4 consecutive empty responses") {
+		t.Errorf("error event = %q, want it to name 4 consecutive empty responses", errMsg)
+	}
+
 	hist, err := s.store.Load(tid)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(hist) != 2 {
-		t.Fatalf("history messages = %d, want 2 (user + assistant)", len(hist))
+	if len(hist) != 1 {
+		t.Fatalf("history messages = %d, want 1 (user only; the failed turn persists nothing)", len(hist))
 	}
-	if hist[0].Role != "user" || hist[1].Role != "assistant" {
-		t.Fatalf("unexpected roles: %s, %s", hist[0].Role, hist[1].Role)
-	}
-	text, _, _ := store.PartsToLLM(hist[1].Content)
-	if text != "recovered" {
-		t.Errorf("assistant text = %q, want %q", text, "recovered")
+	if hist[0].Role != "user" {
+		t.Fatalf("unexpected role: %s", hist[0].Role)
 	}
 }

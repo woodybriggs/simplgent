@@ -7,8 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -20,7 +21,27 @@ import (
 )
 
 const logPrefix = "[simplgent]"
+
 const maxSwaps = 5
+
+// maxEmptyNudges bounds consecutive empty completions per turn (F7): after
+// this many nudges, a further empty response fails the turn instead of
+// nudging the model forever.
+const maxEmptyNudges = 3
+
+// turnIdleTimeout is the no-progress watchdog for a turn that holds the
+// single-flight slot (P2-11): if no stream event is emitted, no model
+// chunk arrives, and the turn is not inside tool execution for this long,
+// the turn fails instead of holding the slot forever. The 60s per-chunk
+// LLM watchdog (F2) covers stalls inside a request; this covers the
+// turn-level gaps around them. A package var (not const) so tests can
+// shorten it; production value is 5 minutes.
+var turnIdleTimeout = 5 * time.Minute
+
+// compactionTimeout bounds one compaction summarization request (F11): the
+// turn's context is threaded in and this budget is applied on top, so a hung
+// summarizer cannot park the loop and a canceled turn aborts it promptly.
+const compactionTimeout = 5 * time.Minute
 
 // Context window thresholds: above compactThresholdPct a hint is injected
 // telling the agent to compact; above hardCompactPct the thread is compacted
@@ -32,25 +53,16 @@ const (
 	hardCompactPct       = 0.90
 )
 
-// ThreadMessage is a unit of communication between parent and child threads.
-type ThreadMessage struct {
-	From    string // thread ID of sender
-	Type    string // "text", "done", "context"
-	Content string
-}
+// maxContextLenCompacts bounds how many times one runLoop call forces a
+// compaction after a context-length rejection (P0-2) before surfacing the
+// error to the exit gate. A compaction that cannot shrink the request far
+// enough must not loop; the gate bounds re-entry across attempts.
+const maxContextLenCompacts = 1
 
-// ThreadBus enables bidirectional communication between a parent and child thread.
-type ThreadBus struct {
-	ToChild  chan ThreadMessage
-	ToParent chan ThreadMessage
-}
-
-func NewThreadBus() *ThreadBus {
-	return &ThreadBus{
-		ToChild:  make(chan ThreadMessage, 16),
-		ToParent: make(chan ThreadMessage, 16),
-	}
-}
+// maxErrorBackoff caps how long the exit gate may sleep between error
+// re-entries, including a server's Retry-After (P0-2): a huge or hostile
+// value must not park the turn for minutes.
+const maxErrorBackoff = 30 * time.Second
 
 // swapInfo represents a request to hand off the conversation to another agent.
 type swapInfo struct {
@@ -86,9 +98,8 @@ type System struct {
 	lua                 markdown.LuaRunner
 	logWriter           io.Writer
 	threads             *ThreadManager
-	queuedMu            sync.Mutex          // guards queued
-	queued              map[string][]string // root thread → user messages queued while its turn runs (lossless inbox)
-	boards              *TaskBoard // durable per-root plan/task boards (nil = feature off)
+	eventLogs           EventLogStore   // per-thread EventLog registry (design §4.4): inbox today; notifications + cross-thread next
+	boards              *TaskBoard      // durable per-root plan/task boards (nil = feature off)
 	taskClassifier      *taskClassifier // system:1 agent driving auto-compaction (nil = disabled)
 	compactionThreshold float64         // fraction of context window to trigger compaction hints (default 0.20)
 }
@@ -108,6 +119,37 @@ func sendEvent(events chan<- StreamEvent, event StreamEvent) {
 	select {
 	case events <- event:
 	default:
+	}
+}
+
+// emitBounded sends on an attached consumer's output-plane stream without
+// ever blocking the producer (F6). The stream is display-only: the
+// conversation is persisted independently by runLoop, so a consumer that
+// stops draining loses display events, never work. Policy is
+// drop-oldest — when the buffer is full the oldest queued event is
+// discarded to make room for the newest, which keeps the latest state
+// visible and, because terminal events (done/error/canceled) are emitted
+// last, keeps them from being crowded out. Every drop is logged so a
+// wedged consumer is diagnosable instead of silent. The EventLog/wake
+// input plane is a different plane and never routes through here.
+func (s *System) emitBounded(events chan StreamEvent, event StreamEvent) {
+	select {
+	case events <- event:
+		return
+	default:
+	}
+	// Full: make room by dropping the oldest queued event.
+	select {
+	case <-events:
+	default:
+	}
+	select {
+	case events <- event:
+		s.logMsg("[AGENT] stream event dropped (drop-oldest, consumer not draining): %s", event.Type)
+	default:
+		// Unreachable with a single producer (runLoop owns the stream);
+		// kept so the send can never block if that ever changes.
+		s.logMsg("[AGENT] stream event dropped (no room, consumer not draining): %s", event.Type)
 	}
 }
 
@@ -710,7 +752,10 @@ func (s *System) registerDecisionTool(name string, fm *markdown.FrontMatter, pre
 // keeping the last keepLast messages. Returns a human-readable result and the
 // rebuilt in-memory message slice. If compaction isn't needed, returns the
 // current history unchanged.
-func (s *System) compactThread(threadID, agentName, model string, keepLast int, focus string) (string, []llm.Message, error) {
+// ctx is the turn's context (F11/P0-3): compaction is cancellable with the
+// turn and additionally bounded by compactionTimeout, instead of running on
+// context.Background() where a hung summarizer parked the loop forever.
+func (s *System) compactThread(ctx context.Context, threadID, agentName, model string, keepLast int, focus string) (string, []llm.Message, error) {
 	fullHistory, err := s.store.Load(threadID)
 	if err != nil {
 		return "", nil, fmt.Errorf("loading history: %w", err)
@@ -756,15 +801,29 @@ func (s *System) compactThread(threadID, agentName, model string, keepLast int, 
 	}
 
 	s.logMsg("[AGENT:%s] compacting: %d old messages -> summary", agentName, len(oldMessages))
-	ch, err := s.llm.ChatStream(context.Background(), model, summaryMsgs, nil, threadID, "")
+	// Compaction-specific budget derived from the turn's ctx (F11): a
+	// canceled turn aborts the summarizer; the timeout bounds a hung one.
+	cctx, cancel := context.WithTimeout(ctx, compactionTimeout)
+	defer cancel()
+	ch, err := s.llm.ChatStream(cctx, model, summaryMsgs, nil, threadID, "")
 	if err != nil {
 		return "", nil, fmt.Errorf("calling LLM for summarization: %w", err)
 	}
 	var summary strings.Builder
 	for chunk := range ch {
+		// P0-5: never rewrite history from a truncated summary stream —
+		// an empty or partial summary would silently erase the thread.
+		if chunk.Err != nil {
+			return "", nil, fmt.Errorf("summarization stream: %w", chunk.Err)
+		}
 		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
 			summary.WriteString(chunk.Choices[0].Delta.Content)
 		}
+	}
+	if err := cctx.Err(); err != nil {
+		// Cancelled or timed out mid-summary: never rewrite history with a
+		// truncated summary — report the failure, keep the thread intact.
+		return "", nil, fmt.Errorf("summarization interrupted: %w", err)
 	}
 
 	summaryText := fmt.Sprintf(store.CompactionPrefix+" — older messages were compacted]\n%s\n[/Conversation Summary]", summary.String())
@@ -868,7 +927,7 @@ func (s *System) classifyTaskComplete(task, message, threadID string) bool {
 // break: the classifier must be configured, context usage must be above the
 // soft threshold, and the classifier must signal task completion. Returns the
 // (possibly rebuilt) message slice.
-func (s *System) maybeAutoCompact(threadID, agentName, model, task, message string, promptTokens int, messages []llm.Message) []llm.Message {
+func (s *System) maybeAutoCompact(ctx context.Context, threadID, agentName, model, task, message string, promptTokens int, messages []llm.Message) []llm.Message {
 	if s.taskClassifier == nil {
 		return messages
 	}
@@ -883,7 +942,7 @@ func (s *System) maybeAutoCompact(threadID, agentName, model, task, message stri
 		return messages
 	}
 	s.logMsg("[AUTO-COMPACT] task completion signal at ~%d tokens, compacting thread %s", promptTokens, shortID(threadID))
-	_, newMsgs, err := s.compactThread(threadID, agentName, model, 10, "recent task activity")
+	_, newMsgs, err := s.compactThread(ctx, threadID, agentName, model, 10, "recent task activity")
 	if err != nil {
 		s.logMsg("[AUTO-COMPACT] compaction failed: %v", err)
 		return messages
@@ -939,37 +998,238 @@ func (s *System) HandleMessage(userMessage string, threadID string) (<-chan Stre
 	return s.HandleMessageWithContext(context.Background(), userMessage, threadID)
 }
 
+// runEntry distinguishes how a runLoop invocation enters a turn.
+type runEntry int
+
+const (
+	// entryNew carries a user message: appended to history + store up front.
+	entryNew runEntry = iota
+	// entryContinue is a continuation turn (exit gate / idle supervisor):
+	// no synthetic user message — the top-of-loop drain folds pending work.
+	entryContinue
+)
+
 // HandleMessageWithContext runs the agent loop with a context for cancellation.
 func (s *System) HandleMessageWithContext(ctx context.Context, userMessage string, threadID string) (<-chan StreamEvent, string) {
 	if threadID == "" {
 		threadID = s.store.NewThread()
 	}
+	// Register the root log up front so a cross-thread Send can target this
+	// thread from the instant it exists (design §4.4: logFor used by spawn,
+	// HandleMessageWithContext, and Send).
+	s.logFor(threadID)
 	s.logMsg("[USER] %s (thread=%s)", truncate(userMessage, 200), shortID(threadID))
 
+	log := s.logFor(threadID)
+	// Idle wake supervisor (design §4.5): once this root has run a turn,
+	// queued work re-enters via the wake channel without user input (F5).
+	s.ensureSupervisor(log)
+
 	events := make(chan StreamEvent, 64)
+	active, won := log.BeginTurn(events)
+	if !won {
+		// Join the in-flight turn (design §4.5): the message waits
+		// losslessly in the log and the active turn's exit gate folds it in
+		// before the stream closes — one consumer per root preserved.
+		if strings.TrimSpace(userMessage) != "" {
+			log.Append(Event{Kind: EventUserMessage, Text: userMessage})
+		}
+		return active, threadID
+	}
 	go func() {
-		defer close(events)
-		s.runLoop(ctx, userMessage, threadID, events, nil, nil)
+		s.runTurn(ctx, userMessage, threadID, events, log)
 	}()
 
 	return events, threadID
 }
 
+// logFor returns the EventLog for threadID (get-or-create, exact key).
+// Callers normalize with rootThreadID first when they mean the owning
+// conversation — the inbox paths below always do.
+func (s *System) logFor(threadID string) *EventLog {
+	return s.eventLogs.Register(threadID)
+}
+
+// rootLog resolves the owning conversation's inbox for any thread ID —
+// the one place that knows child IDs share the root's inbox (design §4.4).
+// QueueMessage, DrainQueued, ThreadBusy, and the server's resume check all
+// normalize through it instead of repeating logFor(rootThreadID(...)).
+func (s *System) rootLog(threadID string) *EventLog {
+	return s.logFor(rootThreadID(threadID))
+}
+
+// hasWakeableWork reports whether threadID's root still has work the server
+// should attach to before closing its response: queued events or a turn in
+// flight (design §4.7 — a dead turn must not strand work, F1). foldOwnLog's
+// Drain() empties the log wholesale, so a resume turn that folds leaves
+// Pending at zero and handleChat's loop terminates once the root is quiet.
+func (s *System) hasWakeableWork(threadID string) bool {
+	log := s.rootLog(threadID)
+	return log.Active() || log.Pending() > 0
+}
+
+// ThreadBusy reports whether threadID's root conversation currently has a
+// turn in flight — including a supervisor continuation the caller is not
+// streaming (design §4.8 risk 1: poll-based observability). False when work
+// is merely queued with no turn running.
+func (s *System) ThreadBusy(threadID string) bool {
+	return s.rootLog(threadID).Active()
+}
+
+// runTurn is the single-flight turn wrapper (design §4.5): it drives
+// runLoop, applies the exit gate — re-entering on the same stream while
+// work is pending — bounds error re-entry, and closes the stream on final
+// exit. It owns events: no other goroutine closes it.
+func (s *System) runTurn(ctx context.Context, userMessage, threadID string, events chan StreamEvent, log *EventLog) {
+	defer close(events)
+	// Panic containment (F3/P0-4): runLoop recovers internally and exits
+	// through the gate below; this net catches panics in the gate itself
+	// (FinishTurn, backoff, turn_end). Best-effort error event so the
+	// consumer isn't left waiting, then EndTurn mirrors the bounded-error
+	// exit: slot released, queued events wait for the next wake.
+	defer func() {
+		if r := recover(); r != nil {
+			stack := make([]byte, 64<<10)
+			stack = stack[:runtime.Stack(stack, false)]
+			s.logMsg("[AGENT] panic recovered in turn %s: %v %s", shortID(threadID), r, stack)
+			s.emitBounded(events, StreamEvent{Type: "error", Error: fmt.Sprintf("panic: %v", r)})
+			log.EndTurn()
+		}
+	}()
+	const maxErrorReentries = 3
+	errStreak := 0
+	// An empty message is a continuation (supervisor wake, server resume
+	// drive): entry-continue folds the log's pending work and carries no
+	// synthetic user message (design §4.5). Only a real user message starts
+	// entry-new — otherwise every supervisor continuation would persist a
+	// phantom empty user message (verified against store.PartsFromUser("")).
+	entry := entryNew
+	msg := userMessage
+	if strings.TrimSpace(msg) == "" {
+		entry = entryContinue
+	}
+	for {
+		_, err := s.runLoop(ctx, msg, threadID, events, nil, entry)
+		entry = entryContinue
+		msg = "" // continuations carry no synthetic user message
+
+		if ctx.Err() != nil {
+			// Cancelled: release the slot; pending events wait for the next
+			// user message or a fresh Append's wake.
+			log.EndTurn()
+			return
+		}
+		if err != nil {
+			errStreak++
+		} else {
+			errStreak = 0
+		}
+		if !log.FinishTurn() {
+			return // idle — slot released, stream closes via defer
+		}
+		// Exit-gate telemetry (P2-11): re-entry means work arrived while
+		// the turn was running — make it observable with the pending
+		// count. Pending is a second lock acquisition after FinishTurn's
+		// check, so the count is approximate (more may have landed since);
+		// it is a log line, not a billing record.
+		s.logMsg("[AGENT] exit gate re-entry: pending=%d err=%v streak=%d", log.Pending(), err, errStreak)
+		// Work arrived during the turn — re-enter on the same stream.
+		if err != nil {
+			if errStreak > maxErrorReentries {
+				// Bounded: a persistently failing LLM must not spin (F1).
+				// Events stay in the log for the next wake or user message.
+				s.logMsg("[AGENT] error re-entry bound reached; %d event(s) left queued", log.Pending())
+				log.EndTurn()
+				return
+			}
+			backoff := errorBackoff(err, errStreak)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+				log.EndTurn()
+				return
+			}
+		}
+		s.emitBounded(events, StreamEvent{Type: "turn_end", ThreadID: threadID})
+	}
+}
+
+// errorBackoff computes how long the exit gate sleeps before re-entering
+// after a failed attempt: exponential by streak (100ms, 200ms, 400ms, …),
+// raised to the server's Retry-After on retryable errors (408/429/5xx,
+// transport) when that asks for a longer wait, and always bounded by
+// maxErrorBackoff so a huge or hostile Retry-After cannot park the turn.
+// Terminal errors (401/403/other 4xx) ignore Retry-After — waiting cannot
+// make them succeed.
+func errorBackoff(err error, streak int) time.Duration {
+	backoff := time.Duration(1<<uint(streak-1)) * 100 * time.Millisecond
+	if llm.IsRetryable(err) {
+		if ra := llm.RetryAfter(err); ra > backoff {
+			backoff = ra
+		}
+	}
+	if backoff > maxErrorBackoff {
+		backoff = maxErrorBackoff
+	}
+	return backoff
+}
+
+// ensureSupervisor starts the idle wake supervisor for log exactly once
+// (design §4.5): a long-lived goroutine parked on the log's wake channel
+// that claims a continuation turn when work arrives while the root is
+// idle — the F5 fix (queued work re-enters without user input). Started
+// from HandleMessageWithContext: only roots that have run a turn need it;
+// a log created by QueueMessage/notify alone folds its backlog on the
+// next HandleMessage instead.
+func (s *System) ensureSupervisor(log *EventLog) {
+	log.supOnce.Do(func() { go s.supervise(log) })
+}
+
+func (s *System) supervise(log *EventLog) {
+	threadID := log.Key()
+	for {
+		select {
+		case <-log.Wake():
+			events := make(chan StreamEvent, 64)
+			if !log.ClaimTurn(events) {
+				continue // stale token or active turn's gate owns the work
+			}
+			s.runContinuation(threadID, events, log)
+		case <-log.Done():
+			return
+		}
+	}
+}
+
+// runContinuation runs a supervisor-initiated turn: no user message, no
+// attached consumer — the supervisor drains the stream, logging terminal
+// events only (design §4.5: the core guarantee is that the work is
+// processed and persisted; serving the stream is a consumer-side concern).
+func (s *System) runContinuation(threadID string, events chan StreamEvent, log *EventLog) {
+	go func() {
+		for ev := range events {
+			switch ev.Type {
+			case "done", "error", "canceled":
+				s.logMsg("[AGENT] continuation turn %s: %s", shortID(threadID), ev.Type)
+			}
+		}
+	}()
+	s.runTurn(context.Background(), "", threadID, events, log)
+}
+
 // QueueMessage records a user message for a thread whose turn is already
 // running. The inbox is lossless (messages wait in FIFO order until the
 // thread's runLoop drains them). Keys are normalized to the root thread so
-// a view scoped to a child and the root's loop share one inbox.
+// a view scoped to a child and the root's loop share one inbox. Storage is
+// the thread's EventLog: unbounded, never drops, never blocks the producer.
 func (s *System) QueueMessage(threadID, text string) {
 	if strings.TrimSpace(text) == "" {
 		return
 	}
-	key := rootThreadID(threadID)
-	s.queuedMu.Lock()
-	defer s.queuedMu.Unlock()
-	if s.queued == nil {
-		s.queued = make(map[string][]string)
-	}
-	s.queued[key] = append(s.queued[key], text)
+	s.rootLog(threadID).Append(Event{
+		Kind: EventUserMessage,
+		Text: text,
+	})
 }
 
 // DrainQueued removes every message queued for the thread and returns them
@@ -977,47 +1237,176 @@ func (s *System) QueueMessage(threadID, text string) {
 // ThreadManager.DrainNotifications: drain-all + clear. The join lives here
 // so every consumer folds queued messages identically.
 func (s *System) DrainQueued(threadID string) string {
-	key := rootThreadID(threadID)
-	s.queuedMu.Lock()
-	defer s.queuedMu.Unlock()
-	msgs := s.queued[key]
-	delete(s.queued, key)
+	evs := s.rootLog(threadID).DrainByKind(EventUserMessage)
+	if len(evs) == 0 {
+		return ""
+	}
+	msgs := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		msgs = append(msgs, ev.Text)
+	}
 	return strings.Join(msgs, "\n")
 }
 
-// injectQueued drains the thread's inbox into the running conversation as a
-// single role:"user" message, persisting it for replay. ok is false when
-// nothing was queued.
-func (s *System) injectQueued(threadID string, messages *[]llm.Message) bool {
-	joined := s.DrainQueued(threadID)
-	if joined == "" {
+// foldOwnLog drains the thread's own exact-key EventLog and folds every
+// pending event into the conversation (design §4.3 join rules): user
+// messages join with a newline into one role:"user" message, notifications
+// into one [Notification] block, cross-thread messages as attributed lines.
+// Every folded block is persisted with the same store.Append convention as
+// the user message (F4.3/P1-7) so the store stays durable ahead of any
+// truncation. Returns true when anything was folded. Keying (not a
+// main-bus guard) provides inbox isolation: a child loop drains its own
+// log, which never holds root-keyed work.
+func (s *System) foldOwnLog(threadID string, messages *[]llm.Message) bool {
+	evs := s.logFor(threadID).Drain()
+	if len(evs) == 0 {
 		return false
 	}
-	s.logMsg("[AGENT] injecting queued user message (%d chars)", len(joined))
-	s.store.Append(threadID, store.StoredMessage{
-		Role:    "user",
-		Content: store.PartsFromUser(joined),
-	})
-	*messages = append(*messages, llm.Message{Role: "user", Content: joined})
-	return true
+	var userMsgs []string
+	notifCount := 0
+	nl := string([]byte{10}) // line terminator for folded message blocks
+	var notifSB, crossSB strings.Builder
+	for _, ev := range evs {
+		switch ev.Kind {
+		case EventUserMessage:
+			userMsgs = append(userMsgs, ev.Text)
+		case EventNotification:
+			if n := ev.Notif; n != nil {
+				fmt.Fprintf(&notifSB, "[Notification] Background task %s (%s) stopped: %s%s", shortID(n.ThreadID), n.Agent, n.Message, nl)
+				notifCount++
+			}
+		case EventCrossThread:
+			if c := ev.Cross; c != nil {
+				if c.Type == "done" {
+					fmt.Fprintf(&crossSB, "[Task %s] completed: %s%s", shortID(ev.From), c.Content, nl)
+				} else {
+					fmt.Fprintf(&crossSB, "[Cross-thread from %s] %s%s", shortID(ev.From), c.Content, nl)
+				}
+			}
+		}
+	}
+	// Persistence seam (F4.3/P1-7): every block the model sees in the folded
+	// window must be durable before any later truncation (hard compaction's
+	// ReplaceMessages rewrites the store from Load). The EventLog is drained
+	// take-all-and-clear, so each event is folded — and persisted — exactly
+	// once; content already in the store never re-enters this fold (it comes
+	// from runLoop's history load). Appends happen in the same sequence as
+	// the model-visible appends below, so store order == prompt order.
+	if len(userMsgs) > 0 {
+		joined := strings.Join(userMsgs, nl)
+		s.logMsg("[AGENT] injecting queued user message (%d chars)", len(joined))
+		s.store.Append(threadID, store.StoredMessage{
+			Role:    "user",
+			Content: store.PartsFromUser(joined),
+		})
+		*messages = append(*messages, llm.Message{Role: "user", Content: joined})
+	}
+	if notifCount > 0 {
+		s.logMsg("[AGENT] injecting %d notification(s)", notifCount)
+		s.store.Append(threadID, store.StoredMessage{
+			Role:    "user",
+			Content: store.PartsFromUser(notifSB.String()),
+		})
+		*messages = append(*messages, llm.Message{Role: "user", Content: notifSB.String()})
+	}
+	if crossSB.Len() > 0 {
+		s.logMsg("[AGENT] injecting cross-thread message(s)")
+		s.store.Append(threadID, store.StoredMessage{
+			Role:    "user",
+			Content: store.PartsFromUser(crossSB.String()),
+		})
+		*messages = append(*messages, llm.Message{Role: "user", Content: crossSB.String()})
+	}
+	return len(userMsgs) > 0 || notifCount > 0 || crossSB.Len() > 0
 }
 
-func (s *System) runLoop(ctx context.Context, userMessage string, threadID string, events chan<- StreamEvent, bus *ThreadBus, eventsActive *atomic.Bool, initialAgent ...string) (string, error) {
+func (s *System) runLoop(ctx context.Context, userMessage string, threadID string, events chan StreamEvent, eventsActive *atomic.Bool, entry runEntry, initialAgent ...string) (result string, err error) {
+	// No-progress watchdog plumbing (P2-11): declared before emit so every
+	// emitted event counts as progress. One timer per turn — the goroutine
+	// after the recover net below owns it; stopWD closes it on every
+	// runLoop exit (normal, error, panic), so nothing leaks.
+	ctx, cancelTurn := context.WithCancel(ctx)
+	defer cancelTurn()
+	var idleTripped atomic.Bool // set when the watchdog fails the turn
+	var toolPhase atomic.Bool   // set while the turn executes tools
+	idle := turnIdleTimeout
+	bump := make(chan struct{}, 1) // cap 1, coalescing; single producer (this goroutine)
+	bumpIdle := func() {
+		select {
+		case bump <- struct{}{}:
+		default:
+		}
+	}
+
 	// emit sends an event only when eventsActive is nil (always active) or true.
 	emit := func(event StreamEvent) {
+		bumpIdle() // any emitted event is turn progress (P2-11)
 		if eventsActive != nil && !eventsActive.Load() {
 			return
 		}
-		// HandleMessage callers (eventsActive == nil) always drain the stream
-		// until it closes, so deliver every event: dropping one (e.g. done or
-		// canceled) leaves the client waiting. Managed threads may have no
-		// reader, so their sends stay best-effort.
+		// Attached consumers (eventsActive == nil, HandleMessage → server/
+		// TUI) must not wedge the turn on a stalled reader (F6): the output
+		// plane is display-only (the conversation is persisted separately),
+		// so emitBounded drops oldest display events under backpressure
+		// instead of blocking — terminal events are emitted last and stay.
+		// Managed threads may have no reader at all, so their sends stay
+		// best-effort non-blocking (drop-newest, silent).
 		if eventsActive == nil {
-			events <- event
+			s.emitBounded(events, event)
 			return
 		}
 		sendEvent(events, event)
 	}
+
+	// Panic containment (F3/P0-4): a panic anywhere in the loop body becomes
+	// a normal error exit — the stack is logged, an error event is emitted,
+	// and runTurn's exit gate (FinishTurn / bounded error re-entry / EndTurn)
+	// releases the single-flight slot exactly as for any other failure, so
+	// queued work survives instead of the process dying.
+	defer func() {
+		if r := recover(); r != nil {
+			stack := make([]byte, 64<<10)
+			stack = stack[:runtime.Stack(stack, false)]
+			s.logMsg("[AGENT] panic recovered in runLoop: %v %s", r, stack)
+			emit(StreamEvent{Type: "error", Error: fmt.Sprintf("panic: %v", r)})
+			result, err = "", fmt.Errorf("panic: %v", r)
+		}
+	}()
+
+	// Watchdog goroutine (P2-11): a no-progress turn must not hold the
+	// single-flight slot forever. Progress = emitted event, received model
+	// chunk, or fresh iteration; long-quiet-but-legitimate phases (tool
+	// execution — approvals, slow tools, child waits) re-arm instead of
+	// tripping via toolPhase. Approvals are TTL-bounded at 10m (F12), so
+	// even a wedged approval cannot outlive this watchdog indefinitely.
+	// Compaction runs on its own context (F11) and is bounded by the 60s
+	// per-chunk LLM watchdog (F2) for stalls; a compaction that streams
+	// longer than the idle window fails the turn when it returns —
+	// accepted, and far cheaper than threading progress bumps through
+	// every compaction path.
+	stopWD := make(chan struct{})
+	defer close(stopWD)
+	go func() {
+		t := time.NewTimer(idle)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopWD:
+				return
+			case <-bump:
+				t.Reset(idle)
+			case <-t.C:
+				if toolPhase.Load() || idleTripped.Load() {
+					t.Reset(idle)
+					continue
+				}
+				idleTripped.Store(true)
+				s.logMsg("[AGENT] idle-turn watchdog: no progress for %s; failing the turn (thread=%s)", idle, shortID(threadID))
+				cancelTurn()
+				return
+			}
+		}
+	}()
 
 	history, err := s.store.Load(threadID)
 	if err != nil {
@@ -1040,51 +1429,66 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 	// Build messages from history (system prompt is prepended per-agent in the loop).
 	messages := rebuildMessages(history)
 
-	messages = append(messages, llm.Message{
-		Role:    "user",
-		Content: userMessage,
-	})
-	s.store.Append(threadID, store.StoredMessage{
-		Role:    "user",
-		Content: store.PartsFromUser(userMessage),
-	})
+	if entry == entryNew {
+		messages = append(messages, llm.Message{
+			Role:    "user",
+			Content: userMessage,
+		})
+		s.store.Append(threadID, store.StoredMessage{
+			Role:    "user",
+			Content: store.PartsFromUser(userMessage),
+		})
+	}
 
 	swapCount := 0
-	toolRounds := 0  // tool rounds completed this turn, for compact_every
-	emptyNudges := 0 // consecutive empty completions nudged so far in this turn
-	var promptTokens int // from the last LLM response usage
+	toolRounds := 0         // tool rounds completed this turn, for compact_every
+	emptyNudges := 0        // consecutive empty completions nudged so far in this turn
+	contextLenCompacts := 0 // forced compactions after context-length errors this runLoop call
+	var promptTokens int    // from the last LLM response usage
 
 	// canceled ends the turn because ctx was canceled (the user stopped it).
 	// Only this thread's loop stops: background tasks have their own contexts.
 	canceled := func() (string, error) {
+		if idleTripped.Load() {
+			// The watchdog canceled the ctx (P2-11): fail with the reason
+			// instead of a bare "canceled", so the consumer and the exit
+			// gate can tell a stalled turn from a user stop.
+			werr := fmt.Errorf("no progress for %s while holding the turn (idle-turn watchdog); failing it", idle)
+			s.logMsg("[AGENT] %v (thread=%s)", werr, shortID(threadID))
+			emit(StreamEvent{Type: "error", Error: werr.Error(), ThreadID: threadID})
+			return "", werr
+		}
 		s.logMsg("[AGENT] turn canceled")
 		emit(StreamEvent{Type: "canceled", ThreadID: threadID})
 		return "", ctx.Err()
 	}
 
-	var isMainBus = bus == nil
+	// Root-only behavior keys off the thread ID (design §4.6): the bus
+	// flag is gone, so "am I the root loop?" is now explicit.
+	isRoot := rootThreadID(threadID) == threadID
+	firstPass := true
 	for {
 		if ctx.Err() != nil {
 			return canceled()
 		}
+		// Fresh iteration: any tool phase from the previous round is over,
+		// and the model call ahead counts as activity (P2-11).
+		toolPhase.Store(false)
+		bumpIdle()
 
-		// Check for notifications from background tasks.
-		if notifs := s.threads.DrainNotifications(); len(notifs) > 0 {
-			var sb strings.Builder
-			for _, n := range notifs {
-				sb.WriteString(fmt.Sprintf("[Notification] Background task %s (%s) stopped: %s\n", shortID(n.ThreadID), n.Agent, n.Message))
-			}
-			notifMsg := sb.String()
-			s.logMsg("[AGENT] injecting %d notification(s)", len(notifs))
-			messages = append(messages, llm.Message{Role: "user", Content: notifMsg})
+		// Single drain of the thread's own exact-key log (design §4.3/§4.5):
+		// fold every pending kind into the conversation before the next
+		// request. Keying (F4.2) keeps a child loop off the root's inbox —
+		// no main-bus guard needed for the drain itself.
+		folded := s.foldOwnLog(threadID, &messages)
+		if entry == entryContinue && firstPass && !folded {
+			// Continuation with no work (raced with another drainer): exit
+			// without an LLM call so the exit gate cannot spin.
+			s.logMsg("[AGENT] continuation turn found no pending work")
+			emit(StreamEvent{Type: "done", ThreadID: threadID})
+			return "", nil
 		}
-
-		// Inbox: messages the user queued while this thread was mid-turn
-		// fold in as one user message before the next request. Child loops
-		// (bus != nil) must not steal the root's inbox.
-		if isMainBus {
-			s.injectQueued(threadID, &messages)
-		}
+		firstPass = false
 		agent, err := s.loadAgent(currentAgentName, &markdown.ThreadMeta{
 			PromptTokens: promptTokens,
 		})
@@ -1102,7 +1506,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		var toolDefs []tools.ToolDefinition
 		seenTools := make(map[string]bool)
 		for _, builtin := range []string{"do_task", "delegate_task", "check_task", "await_task", "stop_task", "list_tasks", "compact_history", "swap_agent", "reload", "plan"} {
-			if !isMainBus && (builtin == "do_task" || builtin == "delegate_task" || builtin == "check_task" || builtin == "await_task" || builtin == "stop_task" || builtin == "list_tasks" || builtin == "compact_history") {
+			if !isRoot && (builtin == "do_task" || builtin == "delegate_task" || builtin == "check_task" || builtin == "await_task" || builtin == "stop_task" || builtin == "list_tasks" || builtin == "compact_history") {
 				continue
 			}
 			if t, ok := s.tools.Get(builtin); ok {
@@ -1129,13 +1533,15 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 		// Hard fallback: the model ignored the compaction hint and the window
 		// is nearly full. Compact before the prompt is built so this turn
-		// still fits. compactThread loads from the store, so in-memory-only
-		// messages appended earlier (e.g. notifications) are dropped —
-		// acceptable. On failure fall through to the hint path below: a
-		// failed compaction must never fail the turn.
+		// still fits. compactThread loads from the store; foldOwnLog
+		// persists every folded block (user, notification, cross-thread)
+		// before this point (F4.3/P1-7), so folded content survives into
+		// the compaction input instead of being silently dropped. On
+		// failure fall through to the hint path below: a failed compaction
+		// must never fail the turn.
 		compacted := false
 		if promptTokens > int(float64(ctxWindow)*hardCompactPct) {
-			if _, newMsgs, cerr := s.compactThread(threadID, currentAgentName, agent.Model, 10, "context window nearly full"); cerr == nil {
+			if _, newMsgs, cerr := s.compactThread(ctx, threadID, currentAgentName, agent.Model, 10, "context window nearly full"); cerr == nil {
 				s.logMsg("[AGENT] hard compaction for thread %s: ~%d / %d tokens before compaction", shortID(threadID), promptTokens, ctxWindow)
 				messages = newMsgs
 				compacted = true
@@ -1160,17 +1566,36 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			allMessages = append(allMessages, llm.Message{Role: "user", Content: hint})
 		}
 
-		// Set up bus input channel (nil when no bus).
-		var busIn <-chan ThreadMessage
-		if bus != nil {
-			busIn = bus.ToChild
-		}
 		s.logMsg("[AGENT] calling model %s", agent.Model)
 		ch, err := s.llm.ChatStream(ctx, agent.Model, allMessages, toolDefs, threadID, agent.ReasoningEffort)
 		if ctx.Err() != nil {
 			return canceled()
 		}
 		if err != nil {
+			// P0-2: a context-length rejection is recoverable, but only
+			// after the history shrinks. Force a compaction now and retry
+			// within this loop so the next attempt sends a smaller prompt
+			// instead of failing identically. compactThread rewrites the
+			// store and returns the rebuilt messages; the local budget
+			// stops a still-too-long request from spinning here (the exit
+			// gate bounds re-entry across attempts regardless).
+			if llm.IsContextLength(err) {
+				contextLenCompacts++
+				if contextLenCompacts > maxContextLenCompacts {
+					s.logMsg("[AGENT] context-length error persisted after %d forced compaction(s); surfacing to the exit gate", maxContextLenCompacts)
+				} else if _, newMsgs, cerr := s.compactThread(ctx, threadID, currentAgentName, agent.Model, 10, "context length exceeded by the model"); cerr == nil {
+					s.logMsg("[AGENT] context-length error forced compaction for thread %s", shortID(threadID))
+					messages = newMsgs
+					// promptTokens predates the compaction; zero it so the
+					// hard/soft thresholds re-learn it from the next
+					// response instead of compacting again on a stale
+					// count.
+					promptTokens = 0
+					continue
+				} else {
+					s.logMsg("[AGENT] forced compaction after context-length error failed: %v", cerr)
+				}
+			}
 			s.logMsg("[AGENT] LLM error: %v", err)
 			emit(StreamEvent{Type: "error", Error: err.Error()})
 			return "", err
@@ -1180,25 +1605,47 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		toolCalls := make(map[int]*llm.ToolCall)
 		var lastUsage *llm.Usage
 
-		// Collect LLM response while also checking for bus messages and cancellation.
+		// keepPartial persists streamed text the user already saw when the
+		// turn stops mid-response; half-streamed tool calls are dropped
+		// (they never ran).
+		keepPartial := func() {
+			if content.Len() > 0 {
+				s.store.Append(threadID, store.StoredMessage{
+					Role:    "assistant",
+					Content: store.PartsFromAssistant(content.String(), nil),
+				})
+			}
+		}
+
+		// Collect LLM response while also watching for cancellation.
 		collecting := true
 		for collecting {
 			select {
 			case <-ctx.Done():
-				// Keep the text the user already saw so the agent knows what it
-				// said; drop half-streamed tool calls, which were never run.
-				if content.Len() > 0 {
-					s.store.Append(threadID, store.StoredMessage{
-						Role:    "assistant",
-						Content: store.PartsFromAssistant(content.String(), nil),
-					})
-				}
+				keepPartial()
 				return canceled()
 
 			case chunk, ok := <-ch:
 				if !ok {
 					collecting = false
 					continue
+				}
+				bumpIdle() // every received chunk is model-call progress (P2-11)
+				// P0-5: a truncated stream's partial text is not a final
+				// answer. Nothing is persisted here — content and tool
+				// calls stay local until the response completes — the
+				// error event tells the consumer the attempt failed, and
+				// the exit gate bounds the retry (ErrTruncatedStream is
+				// retryable). A truncation racing a cancel keeps the
+				// partial text, same as any cancel.
+				if chunk.Err != nil {
+					if ctx.Err() != nil {
+						keepPartial()
+						return canceled()
+					}
+					s.logMsg("[AGENT] stream truncated: %v", chunk.Err)
+					emit(StreamEvent{Type: "error", Error: chunk.Err.Error()})
+					return "", chunk.Err
 				}
 				// Capture usage from the final chunk.
 				if chunk.Usage != nil {
@@ -1244,16 +1691,6 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 						existing.Function.Arguments += tc.Function.Arguments
 					}
 				}
-			case msg, ok := <-busIn:
-				if !ok {
-					busIn = nil // closed, stop checking
-					continue
-				}
-				switch msg.Type {
-				case "context":
-					s.logMsg("[AGENT] received context from parent: %s", truncate(msg.Content, 100))
-					messages = append(messages, llm.Message{Role: "user", Content: msg.Content})
-				}
 			}
 		}
 		// Update prompt token count from the LLM response.
@@ -1262,15 +1699,24 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			s.logMsg("[AGENT] usage: prompt=%d completion=%d total=%d", lastUsage.PromptTokens, lastUsage.CompletionTokens, lastUsage.TotalTokens)
 		}
 		// An empty completion (no text, no tool calls) is never a final
-		// answer — the upstream dropped the response. Force a follow-up turn
-		// and keep looping until a non-empty response (final text or tool
-		// calls) arrives; there is no retry budget and no failure path.
+		// answer — the upstream dropped the response. Nudge the model with a
+		// follow-up turn, but only up to maxEmptyNudges times per turn (F7):
+		// a model that keeps replying with nothing fails the turn with a
+		// clear error instead of looping forever.
 		if len(toolCalls) == 0 && content.Len() == 0 {
+			emptyNudges++
+			if emptyNudges > maxEmptyNudges {
+				// Budget exhausted: fail loudly (error event + turn error)
+				// rather than nudging a model that will not answer.
+				err := fmt.Errorf("model returned %d consecutive empty responses", emptyNudges)
+				s.logMsg("[AGENT] %v", err)
+				emit(StreamEvent{Type: "error", Error: err.Error()})
+				return "", err
+			}
 			// Transient nudge (never stored): instead of re-sending the
 			// identical request, append a follow-up turn asking the model
 			// for an actual answer. Lives only in the in-memory message
 			// slice, same convention as the context-window hint above.
-			emptyNudges++
 			messages = append(messages, llm.Message{
 				Role:    "user",
 				Content: "[System] Your previous response was empty. Please provide your final answer now.",
@@ -1288,27 +1734,14 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			})
 
 			// Auto-compaction at natural breaks: a final result was produced.
-			messages = s.maybeAutoCompact(threadID, currentAgentName, agent.Model, userMessage, content.String(), promptTokens, messages)
-
-			// If this is a child thread, send result to parent via bus (non-blocking).
-			if bus != nil {
-				select {
-				case bus.ToParent <- ThreadMessage{
-					From:    threadID,
-					Type:    "done",
-					Content: content.String(),
-				}:
-				default:
-					// nobody reading — result captured by ThreadManager
-				}
-			}
+			messages = s.maybeAutoCompact(ctx, threadID, currentAgentName, agent.Model, userMessage, content.String(), promptTokens, messages)
 
 			// Messages queued during the turn start the next response turn
 			// in this same loop: a second concurrent runLoop would race on
 			// store.Append. turn_end closes the current turn for the UI
 			// while streaming stays on; done is emitted only on real exit,
 			// so the TUI can safely restart from done (the loop is over).
-			if isMainBus && s.injectQueued(threadID, &messages) {
+			if s.foldOwnLog(threadID, &messages) {
 				emit(StreamEvent{Type: "turn_end", ThreadID: threadID})
 				continue
 			}
@@ -1335,6 +1768,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 		// Handle tool calls; detect swap_agent to break and re-enter with new agent.
 		var swapRequest *swapInfo
+		toolPhase.Store(true) // tools may run long or wait on approvals (P2-11)
 		for _, tc := range calls {
 			// Calls not run before a cancel get a placeholder result when the
 			// thread is next loaded (see rebuildMessages).
@@ -1347,8 +1781,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					Agent   string `json:"agent"`
 					Context string `json:"context"`
 				}
-				json.Unmarshal([]byte(tc.Function.Arguments), &args)
-				swapRequest = &swapInfo{Target: args.Agent, Context: args.Context}
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
 				s.logMsg("[AGENT] -> swap_agent(%s)", args.Agent)
 				emit(StreamEvent{
 					Type:       "tool_call",
@@ -1357,8 +1793,34 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					Arguments:  tc.Function.Arguments,
 				})
 
-				// Store the swap as a tool result so history is consistent.
-				swapResult := fmt.Sprintf("Swapping conversation to agent %q.", args.Agent)
+				// Swap budget (F10) and target validation (F9) are decided
+				// here — the one seam where the swap tool result is produced —
+				// so both failure modes give the model an actionable result
+				// instead of a dead turn: it stays on the current agent and
+				// can adapt (name a real agent, or finish without swapping).
+				// This is the only place swapRequest is ever set, so this is
+				// also the only place the per-turn swap budget needs checking.
+				swapResult := ""
+				switch {
+				case swapCount+1 > maxSwaps:
+					swapResult = fmt.Sprintf(
+						"swap_agent rejected: per-turn agent swap limit (%d) reached; stay on agent %q and finish the task without swapping.",
+						maxSwaps, currentAgentName)
+					s.logMsg("[AGENT] swap_agent(%s) rejected: swap budget (%d) exhausted", args.Agent, maxSwaps)
+				default:
+					if _, lerr := s.loadAgent(args.Agent, &markdown.ThreadMeta{PromptTokens: promptTokens}); lerr != nil {
+						// Agent not found or its file fails to load: tell the
+						// model which agents it can actually swap to.
+						names := s.AgentNames()
+						sort.Strings(names)
+						swapResult = fmt.Sprintf("swap_agent failed: %v; available agents: %s", lerr, strings.Join(names, ", "))
+						s.logMsg("[AGENT] swap_agent(%s) failed: %v", args.Agent, lerr)
+					} else {
+						swapRequest = &swapInfo{Target: args.Agent, Context: args.Context}
+						swapResult = fmt.Sprintf("Swapping conversation to agent %q.", args.Agent)
+					}
+				}
+				// Store the swap outcome as a tool result so history is consistent.
 				emit(StreamEvent{
 					Type:       "tool_result",
 					ToolCallID: tc.ID,
@@ -1379,7 +1841,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					Agent string `json:"agent"`
 					Task  string `json:"task"`
 				}
-				json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
 				childThreadID := store.ChildThreadID(threadID)
 				s.logMsg("[AGENT:%s] -> do_task(%s) child=%s: %s", currentAgentName, args.Agent, shortID(childThreadID), truncate(args.Task, 150))
 				emit(StreamEvent{
@@ -1400,7 +1865,13 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					return canceled()
 				}
 				// Wait for child result.
-				childResult := managed.Wait()
+				// F14: bound the wait by the turn's ctx so a wedged
+				// child cannot park this turn forever.
+				childResult, werr := managed.WaitContext(ctx)
+				if werr != nil {
+					s.storeCanceledToolResult(threadID, tc.ID, emit)
+					return canceled()
+				}
 				result := childResult.Content
 				if childResult.Error != nil {
 					result = fmt.Sprintf("Error: %v", childResult.Error)
@@ -1429,7 +1900,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					Agent string `json:"agent"`
 					Task  string `json:"task"`
 				}
-				json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
 				childThreadID := store.ChildThreadID(threadID)
 				s.logMsg("[AGENT:%s] -> delegate_task(%s) child=%s: %s", currentAgentName, args.Agent, shortID(childThreadID), truncate(args.Task, 150))
 				emit(StreamEvent{
@@ -1465,7 +1939,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				var args struct {
 					TaskID string `json:"task_id"`
 				}
-				json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
 				s.logMsg("[AGENT:%s] -> check_task(%s)", currentAgentName, shortID(args.TaskID))
 				emit(StreamEvent{
 					Type:       "tool_call",
@@ -1514,7 +1991,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				var args struct {
 					TaskID string `json:"task_id"`
 				}
-				json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
 				s.logMsg("[AGENT:%s] -> await_task(%s)", currentAgentName, shortID(args.TaskID))
 				emit(StreamEvent{
 					Type:       "tool_call",
@@ -1539,7 +2019,13 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 							return canceled()
 						}
 					}
-					childResult := managed.Wait()
+					// F14: bound the wait by the turn's ctx so a wedged
+					// background task cannot park this turn forever.
+					childResult, werr := managed.WaitContext(ctx)
+					if werr != nil {
+						s.storeCanceledToolResult(threadID, tc.ID, emit)
+						return canceled()
+					}
 					result = childResult.Content
 					if childResult.Error != nil {
 						result = fmt.Sprintf("Error: %v", childResult.Error)
@@ -1568,7 +2054,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				var args struct {
 					TaskID string `json:"task_id"`
 				}
-				json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
 				s.logMsg("[AGENT:%s] -> stop_task(%s)", currentAgentName, shortID(args.TaskID))
 				emit(StreamEvent{
 					Type:       "tool_call",
@@ -1639,7 +2128,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					KeepLast int    `json:"keep_last"`
 					Focus    string `json:"focus"`
 				}
-				json.Unmarshal([]byte(tc.Function.Arguments), &args)
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
 				if args.KeepLast <= 0 {
 					args.KeepLast = 10
 				}
@@ -1652,7 +2144,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				})
 
 				var result string
-				compacted, newMsgs, cerr := s.compactThread(threadID, currentAgentName, agent.Model, args.KeepLast, args.Focus)
+				compacted, newMsgs, cerr := s.compactThread(ctx, threadID, currentAgentName, agent.Model, args.KeepLast, args.Focus)
 				if cerr != nil {
 					result = cerr.Error()
 				} else {
@@ -1735,7 +2227,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				}
 
 				var toolArgs map[string]any
-				json.Unmarshal([]byte(tc.Function.Arguments), &toolArgs)
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &toolArgs); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
 				s.logMsg("[AGENT] -> %s(%v)", tc.Function.Name, summarizeArgs(toolArgs))
 
 				emit(StreamEvent{
@@ -1826,16 +2321,15 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		// just finished. Classify the latest tool result.
 		if len(toolCalls) > 0 {
 			lastMsg := messages[len(messages)-1].Content
-			messages = s.maybeAutoCompact(threadID, currentAgentName, agent.Model, userMessage, lastMsg, promptTokens, messages)
+			messages = s.maybeAutoCompact(ctx, threadID, currentAgentName, agent.Model, userMessage, lastMsg, promptTokens, messages)
 		}
 
 		// If a swap was requested, switch agents and continue the outer loop.
+		// The per-turn swap budget was already enforced at the swap_agent
+		// seam above (the only place swapRequest is set), so a request
+		// reaching this branch is always within budget.
 		if swapRequest != nil {
 			swapCount++
-			if swapCount > maxSwaps {
-				emit(StreamEvent{Type: "error", Error: fmt.Sprintf("exceeded max agent swaps (%d)", maxSwaps)})
-				return "", fmt.Errorf("exceeded max agent swaps (%d)", maxSwaps)
-			}
 
 			// Inject the swap context as a tool result so the new agent sees it.
 			messages = append(messages, llm.Message{

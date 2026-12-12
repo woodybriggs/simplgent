@@ -2,6 +2,9 @@ package core
 
 import (
 	"context"
+	"fmt"
+	"log"
+	"runtime"
 
 	"simplgent/internal/store"
 )
@@ -34,6 +37,18 @@ func executeCancelable(ctx context.Context, exec func(map[string]any) (string, e
 	}
 	done := make(chan out, 1)
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				// Panic containment (F3/P0-4): a panicking tool becomes an
+				// error result instead of killing the goroutine/process, so
+				// the model sees the failure ("Error: panic: ...") and can
+				// adapt. The stack goes to the log for postmortems.
+				stack := make([]byte, 64<<10)
+				stack = stack[:runtime.Stack(stack, false)]
+				log.Printf("panic in tool execution: %v %s", r, stack)
+				done <- out{err: fmt.Errorf("panic: %v", r)}
+			}
+		}()
 		r, e := exec(args)
 		done <- out{r, e}
 	}()
