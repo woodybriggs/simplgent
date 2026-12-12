@@ -130,12 +130,13 @@
       "id": "9b0bb8e1-7639-491a-aed1-1c3044dd0874",
       "plan_id": "fab733ac-302d-47b4-94bf-ef412ba0d7dd",
       "title": "TUI: token/cost readout in header (data already in thread_meta, needs rendering)",
-      "status": "in_progress",
+      "status": "done",
       "assignee_thread_id": "edfc4019-d735-4ad3-9b1a-b90b0a86fcb5",
       "attempts": 0,
       "max_retries": 0,
+      "result_summary": "Done, landed as two commits: 23421d5 (prior plans' work — KV task board, sidebar sections, plan tooling; amended to add cmd/cli/plan*.go + cmd/simplgent-tui/sections*.go that .gitignore's unanchored cli/simplgent-tui patterns had hidden from git add, plus the gitignore anchor fix) and 237e878 (TUI per-thread token readout: StreamEvent.Usage, turn-end emit, header formatTokens, tests). Full gate green (gofmt clean, go vet ./..., go test -mod=vendor -race -count=1 ./... all ok). Note: earlier recorded hashes 0c8bd7d1/8e5605f2/46ea59ba/508f5d13 never existed in git; history now reads 23421d5, 237e878.",
       "created_at": "2026-12-12T04:01:40.63634Z",
-      "updated_at": "2026-12-12T14:32:22.679701Z"
+      "updated_at": "2026-12-12T15:26:46.73805Z"
     },
     {
       "id": "05a23bdb-532a-41d4-9d0f-3b7b96f456d5",
