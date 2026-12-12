@@ -86,6 +86,7 @@ type StreamEvent struct {
 	Error      string `json:"error,omitempty"`
 
 	Approval *ApprovalRequest `json:"approval,omitempty"` // approval_request
+	Usage    *llm.Usage       `json:"usage,omitempty"`    // usage (per-request token counts, emitted once per LLM request)
 }
 
 // System is the core agent system. Agents are loaded on demand and can swap via the swap_agent tool.
@@ -1532,6 +1533,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		if lastUsage != nil {
 			promptTokens = lastUsage.PromptTokens
 			s.logMsg("[AGENT] usage: prompt=%d completion=%d total=%d", lastUsage.PromptTokens, lastUsage.CompletionTokens, lastUsage.TotalTokens)
+			emit(StreamEvent{Type: "usage", Usage: lastUsage, ThreadID: threadID})
 		}
 		// An empty completion (no text, no tool calls) is never a final
 		// answer — the upstream dropped the response. Nudge the model with a

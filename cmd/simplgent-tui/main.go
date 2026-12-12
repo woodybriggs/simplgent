@@ -8,6 +8,7 @@ import (
 	"log"
 	"simplgent"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -266,11 +267,14 @@ type model struct {
 	width     int
 	height    int
 
-	agent      string
-	frame      int
-	started    time.Time
-	toolCalls  int
-	turns      int
+	agent     string
+	frame     int
+	started   time.Time
+	toolCalls int
+	turns     int
+	// token totals for the current thread, accumulated from "usage" events
+	promptTokens, completionTokens, totalTokens int
+
 	followTail bool
 
 	showThinking bool // ctrl+o: expand finished thinking instead of folding it
@@ -596,6 +600,15 @@ func (m *model) handleEvent(ev simplgent.StreamEvent) {
 				break
 			}
 		}
+	case "usage":
+		// Per-turn usage arrives on the same stream as the run; totals are
+		// per-thread (reset in switchToThread) and mirror the log line the
+		// agent emits.
+		if ev.Usage != nil {
+			m.promptTokens += ev.Usage.PromptTokens
+			m.completionTokens += ev.Usage.CompletionTokens
+			m.totalTokens += ev.Usage.TotalTokens
+		}
 	case "sidebar_update":
 		// Whole-sidebar snapshot keyed to the root thread: replaces the
 		// panel's sections and delegates (plan 2445e040).
@@ -742,6 +755,20 @@ func (m *model) switchToThread(threadID string) {
 	}
 	m.focus = focusChat
 	m.input.Blur()
+	m.promptTokens, m.completionTokens, m.totalTokens = 0, 0, 0 // per-thread totals
+}
+
+// formatTokens renders a token count compactly for the header readout:
+// 999 → "999", 12400 → "12.4k", 1500000 → "1.5M".
+func formatTokens(n int) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
+	case n >= 1_000:
+		return fmt.Sprintf("%.1fk", float64(n)/1_000)
+	default:
+		return strconv.Itoa(n)
+	}
 }
 
 // --- Layout ---
@@ -1016,6 +1043,9 @@ func (m *model) View() string {
 	}
 	left := brand + "  " + dimStyle.Render(thread) + "  " + lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Render("◆ "+agent)
 	right := status
+	if m.totalTokens > 0 {
+		right = dimStyle.Render(fmt.Sprintf("%s tok", formatTokens(m.totalTokens))) + "  " + status
+	}
 	gap := max(m.width-lipgloss.Width(left)-lipgloss.Width(right)-1, 1)
 	header := left + strings.Repeat(" ", gap) + right
 	rule := gradient(strings.Repeat("━", m.width), colAccent, colAccent2, false)

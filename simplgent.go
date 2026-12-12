@@ -3,6 +3,7 @@ package simplgent
 import (
 	"io"
 	"simplgent/internal/core"
+	"simplgent/internal/llm"
 	"simplgent/internal/store"
 )
 
@@ -11,6 +12,9 @@ type System = core.System
 
 // StreamEvent is emitted by HandleMessage for each meaningful occurrence.
 type StreamEvent = core.StreamEvent
+
+// Usage carries the per-request token counts attached to a usage event.
+type Usage = llm.Usage
 
 // ThreadManager manages the lifecycle of all threads.
 type ThreadManager = core.ThreadManager
