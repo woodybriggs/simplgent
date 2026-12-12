@@ -926,8 +926,15 @@ result(parts)
 	if len(parts) != 6 {
 		t.Fatalf("expected 6 fields, got %d: %q", len(parts), out2)
 	}
-	// All 6 fields must be non-empty.
+	// language and region come from the system locale (go-locale) and are
+	// environment-dependent: on minimal environments such as locale "C" on
+	// CI runners, region is empty and language may be a bare token like "C".
+	// Their presence is already guaranteed by the 6-field split above, so
+	// only the environment-independent fields must be non-empty.
 	for i, name := range []string{"date", "time", "language", "region", "platform", "working_directory"} {
+		if name == "language" || name == "region" {
+			continue
+		}
 		if parts[i] == "" {
 			t.Fatalf("field %s is empty in %q", name, out2)
 		}
