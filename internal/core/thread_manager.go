@@ -100,17 +100,32 @@ func NewThreadManager(s *System) *ThreadManager {
 // Spawn starts a new root thread (no parent bus).
 func (tm *ThreadManager) Spawn(task, agentName string) *ManagedThread {
 	threadID := tm.system.store.NewThread()
-	return tm.spawn(task, agentName, threadID, "", true)
+	return tm.spawn(task, agentName, threadID, "", "", true)
+}
+
+// SpawnSummoned starts a new root thread on behalf of summon_agent: a peer
+// root (fresh UUID, ParentID "") with no structural parent, but with its
+// completion notification routed to notifyID's root log so the summoner
+// hears about it (summon_agent spec: ParentID stays "", notifyID carries
+// the summoner's root thread ID). Fire-and-forget: emitEvents stays false —
+// no consumer is attached to the returned stream.
+func (tm *ThreadManager) SpawnSummoned(task, agentName, notifyID string) *ManagedThread {
+	threadID := tm.system.store.NewThread()
+	return tm.spawn(task, agentName, threadID, "", notifyID, false)
 }
 
 // SpawnChild starts a child thread under a parent.
 // threadID should be generated via store.ChildThreadID(parentID).
 // If emitEvents is true, the child's runLoop will emit streaming events.
 func (tm *ThreadManager) SpawnChild(task, agentName, threadID, parentID string, emitEvents bool) *ManagedThread {
-	return tm.spawn(task, agentName, threadID, parentID, emitEvents)
+	return tm.spawn(task, agentName, threadID, parentID, "", emitEvents)
 }
 
-func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string, emitEvents bool) *ManagedThread {
+// spawn starts threadID's loop. notifyID overrides whose inbox hears about
+// this thread's completion (summon_agent passes the summoner's root);
+// when it is "" the structural parent is used, and when both are "" nobody
+// is notified — the plain-root case.
+func (tm *ThreadManager) spawn(task, agentName, threadID, parentID, notifyID string, emitEvents bool) *ManagedThread {
 	ctx, cancel := context.WithCancel(context.Background())
 	events := make(chan StreamEvent, 256)
 
@@ -138,6 +153,12 @@ func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string, emitE
 	// panicked before the goroutine ever started (F13).
 	tm.system.logMsg("[THREAD] spawned %s (agent=%s, parent=%s)", shortID(threadID), agentName, shortID(parentID))
 
+	// Whose root log receives this thread's completion notification.
+	notifiedBy := notifyID
+	if notifiedBy == "" {
+		notifiedBy = parentID
+	}
+
 	go func() {
 		defer close(mt.done)
 		defer close(events)
@@ -162,7 +183,7 @@ func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string, emitE
 			mt.Status = StatusStopped
 			mt.result = ThreadResult{Error: panicked}
 			tm.mu.Unlock()
-			tm.notify(parentID, threadID, agentName, "failed", fmt.Sprintf("failed: %v", panicked))
+			tm.notify(notifiedBy, threadID, agentName, "failed", fmt.Sprintf("failed: %v", panicked))
 		}()
 
 		content, err := tm.system.runLoop(ctx, task, threadID, events, &mt.eventsActive, entryNew, agentName)
@@ -179,13 +200,13 @@ func (tm *ThreadManager) spawn(task, agentName, threadID, parentID string, emitE
 		mt.Status = StatusStopped
 		if ctx.Err() != nil {
 			mt.result = ThreadResult{Error: ctx.Err()}
-			tm.notify(parentID, threadID, agentName, "cancelled", "canceled")
+			tm.notify(notifiedBy, threadID, agentName, "cancelled", "canceled")
 		} else if err != nil {
 			mt.result = ThreadResult{Error: err}
-			tm.notify(parentID, threadID, agentName, "failed", fmt.Sprintf("failed: %v", err))
+			tm.notify(notifiedBy, threadID, agentName, "failed", fmt.Sprintf("failed: %v", err))
 		} else {
 			mt.result = ThreadResult{Content: content}
-			tm.notify(parentID, threadID, agentName, "done", truncate(content, 200))
+			tm.notify(notifiedBy, threadID, agentName, "done", truncate(content, 200))
 		}
 	}()
 
@@ -209,6 +230,35 @@ func (tm *ThreadManager) Get(id string) (*ManagedThread, bool) {
 	defer tm.mu.RUnlock()
 	mt, ok := tm.threads[id]
 	return mt, ok
+}
+
+// ParentOf returns threadID's current parent link ("" when detached or
+// never parented). ParentID is mutated at runtime by Detach, so readers
+// outside the manager lock must go through this instead of the field on
+// a Get result.
+func (tm *ThreadManager) ParentOf(id string) (string, bool) {
+	tm.mu.RLock()
+	defer tm.mu.RUnlock()
+	mt, ok := tm.threads[id]
+	if !ok {
+		return "", false
+	}
+	return mt.ParentID, true
+}
+
+// Detach clears threadID's parent link, making it structurally parentless:
+// the old parent's stopTask ownership check and Cancel sweep (both keyed
+// on ParentID) no longer see it, while the thread itself keeps running.
+// Idempotent for a live thread; unknown IDs return an error.
+func (tm *ThreadManager) Detach(id string) error {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	mt, ok := tm.threads[id]
+	if !ok {
+		return fmt.Errorf("unknown thread ID: %s", id)
+	}
+	mt.ParentID = ""
+	return nil
 }
 
 // logFor returns the EventLog for threadID (get-or-create, exact key).
@@ -363,17 +413,19 @@ func (tm *ThreadManager) Cleanup(keepMost int) {
 
 // notify records a completion outcome for a spawned thread: any
 // TaskBoard task assigned to it is updated with status + message
-// (PLAN.md:164 — the board sync runs even when there is no parent to
-// notify), and the parent's per-thread EventLog gets a notification
-// (design §4.4: notifications are written root-keyed, lossless — no
-// cap, no drop-on-full like the old global channel).
-func (tm *ThreadManager) notify(parentID, threadID, agent, status, message string) {
+// (PLAN.md:164 — the board sync runs even when there is no inbox to
+// notify), and notifyID's root EventLog gets a notification (design §4.4:
+// notifications are written root-keyed, lossless — no cap, no drop-on-full
+// like the old global channel). notifyID is "" when the thread has nobody
+// to tell (a plain root); spawn derives it from the summoner's override
+// (summon_agent) or the structural parent.
+func (tm *ThreadManager) notify(notifyID, threadID, agent, status, message string) {
 	tm.syncAssignedTask(threadID, status, message)
-	if parentID == "" {
-		return // root threads have no parent to notify
+	if notifyID == "" {
+		return // nobody to notify (plain root with no summoner)
 	}
 	tm.system.logMsg("[THREAD] notification: %s (%s): %s", shortID(threadID), agent, truncate(message, 100))
-	tm.system.rootLog(parentID).Append(Event{
+	tm.system.rootLog(notifyID).Append(Event{
 		Kind: EventNotification,
 		Notif: &Notification{
 			ThreadID: threadID,
@@ -391,7 +443,7 @@ func (tm *ThreadManager) notify(parentID, threadID, agent, status, message strin
 // inbox event is the primary signal and the TUI reconciles the board
 // on its next poll.
 func (tm *ThreadManager) syncAssignedTask(threadID, status, message string) {
-	root := rootThreadID(threadID)
+	root := tm.system.RootOf(threadID)
 	updatedStr, err := tm.system.runPlan(root, threadID, map[string]any{
 		"action":  "outcome",
 		"status":  status,
@@ -440,7 +492,8 @@ var stopTaskGrace = 5 * time.Second
 // already finished is left alone and its outcome reported.
 func (s *System) stopTask(ctx context.Context, parentID, taskID string) string {
 	managed, ok := s.threads.Get(taskID)
-	if !ok || managed.ParentID != parentID {
+	parent, _ := s.threads.ParentOf(taskID)
+	if !ok || parent != parentID {
 		return fmt.Sprintf("Unknown task ID: %s", taskID)
 	}
 	if status, _ := s.threads.GetStatus(taskID); status != StatusRunning {
@@ -461,4 +514,42 @@ func (s *System) stopTask(ctx context.Context, parentID, taskID string) string {
 	case <-ctx.Done():
 		return fmt.Sprintf("Stop requested for task %s (agent=%s).", taskID, managed.Agent)
 	}
+}
+
+// orphanThread implements the orphan_thread tool: detach target from its
+// parent and durably flag it as the root of its own conversation. The
+// caller must be a root thread in the target's conversation — the root-only
+// gate at tool-offer time is not sufficient on its own (an agent can list
+// the tool in its frontmatter), so the contract is re-checked here.
+// markRoot runs before Detach: kv is the source of truth, and a failed
+// write must leave the tree untouched rather than a parentless thread
+// that still resolves into the old conversation. The result text is the
+// tool contract.
+func (s *System) orphanThread(callerID, target string) string {
+	if !s.IsRootThread(callerID) {
+		return "sub-threads cannot orphan threads"
+	}
+	if target == "" {
+		return "thread_id is required"
+	}
+	if target == callerID {
+		return "cannot orphan the calling thread"
+	}
+	parent, ok := s.threads.ParentOf(target)
+	if !ok {
+		return fmt.Sprintf("Unknown thread ID: %s", target)
+	}
+	if parent == "" {
+		return fmt.Sprintf("Thread %s is already a root thread", shortID(target))
+	}
+	if s.RootOf(target) != callerID {
+		return fmt.Sprintf("Thread %s is not part of this conversation", shortID(target))
+	}
+	if err := s.markRoot(target); err != nil {
+		return fmt.Sprintf("Failed to flag thread %s as root: %v", shortID(target), err)
+	}
+	if err := s.threads.Detach(target); err != nil {
+		return fmt.Sprintf("Flagged thread %s as root, but detach failed: %v", shortID(target), err)
+	}
+	return fmt.Sprintf("Thread %s detached from %s and flagged as its own conversation root.", shortID(target), shortID(parent))
 }

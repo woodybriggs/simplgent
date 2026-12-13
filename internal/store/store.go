@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"simplgent/internal/llm"
 )
@@ -132,13 +135,23 @@ func canonicalValue(v any) any {
 
 type Store struct {
 	dir string
+
+	// titles caches sidecar titles (threads/<id>.meta.json): loaded once at
+	// New, write-through on SetThreadTitle. The store is the only writer in
+	// the process, so the cache cannot drift from the files. Info/ListThreads
+	// serve titles from here; ThreadTitles gives the TUI poll a read that
+	// never touches .jsonl histories.
+	mu     sync.RWMutex
+	titles map[string]threadMeta
 }
 
 func New(dir string) (*Store, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, err
 	}
-	return &Store{dir: dir}, nil
+	s := &Store{dir: dir, titles: make(map[string]threadMeta)}
+	s.loadTitles()
+	return s, nil
 }
 
 func (s *Store) NewThread() string {
@@ -234,6 +247,138 @@ func extractTitle(msgs []StoredMessage) string {
 	return title
 }
 
+// threadMeta is the sidecar persisted beside a thread's message history
+// (threads/<id>.meta.json). Source records who wrote the title: "auto"
+// (generated) or "explicit" (set via the update_thread_title tool). Auto
+// regeneration may overwrite an auto title but never an explicit one —
+// that contract is what keeps agent renames durable.
+type threadMeta struct {
+	Title   string `json:"title"`
+	Source  string `json:"source,omitempty"`
+	Updated string `json:"updated,omitempty"` // RFC3339 of the last write
+}
+
+// TitleMaxLen caps stored titles: the sidebar renders exactly one line.
+const TitleMaxLen = 100
+
+// ErrTitleProtected reports that an auto write would overwrite an explicit
+// title. Expected in the rename-vs-regen race, so callers log it and skip
+// their event rather than fail the turn.
+var ErrTitleProtected = errors.New("store: explicit title protected from auto overwrite")
+
+func (s *Store) metaPath(id string) string {
+	return filepath.Join(s.dir, id+".meta.json")
+}
+
+// SetThreadTitle persists a title for a thread in its sidecar and updates
+// the cache write-through. Validation: non-empty, single line (whitespace
+// collapsed), at most TitleMaxLen chars, source "auto" or "explicit". An
+// auto write over an explicit title is refused with ErrTitleProtected.
+// A stored title takes precedence over the derived extractTitle in Info.
+func (s *Store) SetThreadTitle(id, title, source string) error {
+	title = strings.Join(strings.Fields(title), " ")
+	if title == "" {
+		return errors.New("store: title is empty")
+	}
+	if utf8.RuneCountInString(title) > TitleMaxLen {
+		return fmt.Errorf("store: title exceeds %d chars", TitleMaxLen)
+	}
+	if source != "auto" && source != "explicit" {
+		return fmt.Errorf("store: unknown title source %q", source)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if source == "auto" {
+		if prev, ok := s.titles[id]; ok && prev.Source == "explicit" {
+			return ErrTitleProtected
+		}
+	}
+	meta := threadMeta{Title: title, Source: source, Updated: time.Now().UTC().Format(time.RFC3339)}
+	data, err := json.Marshal(meta)
+	if err != nil {
+		return err
+	}
+	// Atomic: temp + rename so a crash mid-write never leaves a truncated
+	// sidecar that loadTitles would silently skip.
+	tmp, err := os.CreateTemp(s.dir, ".title-*.tmp")
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Rename(tmp.Name(), s.metaPath(id)); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	s.titles[id] = meta
+	return nil
+}
+
+// loadTitles seeds the title cache from existing sidecars at New. A
+// malformed or unreadable sidecar is skipped: that thread degrades to the
+// derived extractTitle fallback without failing New.
+func (s *Store) loadTitles() {
+	matches, err := filepath.Glob(filepath.Join(s.dir, "*.meta.json"))
+	if err != nil {
+		return
+	}
+	for _, path := range matches {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var meta threadMeta
+		if err := json.Unmarshal(data, &meta); err != nil || meta.Title == "" {
+			continue
+		}
+		id := strings.TrimSuffix(filepath.Base(path), ".meta.json")
+		s.titles[id] = meta
+	}
+}
+
+// storedTitle returns the persisted title override for a thread, or "" when
+// none is set. Served from the cache: sidecars are only read at load time,
+// so a broken one degrades to the derived title without per-call I/O.
+func (s *Store) storedTitle(id string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return strings.TrimSpace(s.titles[id].Title)
+}
+
+// ThreadTitle returns the persisted title and source for a thread, or
+// ("", "") when no sidecar exists. Core auto-triggers gate on this:
+// absent → may generate, "auto" → may refresh, "explicit" → never
+// overwrite (the durability contract for agent renames).
+func (s *Store) ThreadTitle(id string) (title, source string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	meta := s.titles[id]
+	return strings.TrimSpace(meta.Title), meta.Source
+}
+
+// ThreadTitles returns a copy of the title cache (thread ID → title).
+// Cheap by construction — no .jsonl reads — so the TUI's 400 ms poll can
+// refresh from it without loading message histories.
+func (s *Store) ThreadTitles() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string, len(s.titles))
+	for id, meta := range s.titles {
+		if meta.Title != "" {
+			out[id] = meta.Title
+		}
+	}
+	return out
+}
+
 // ListThreads returns the stored root threads (not child task threads),
 // most recently updated first.
 func (s *Store) ListThreads() ([]ThreadInfo, error) {
@@ -251,25 +396,39 @@ func (s *Store) ListThreads() ([]ThreadInfo, error) {
 		if strings.Contains(id, ".") {
 			continue // child thread: <parent>.<child>
 		}
-		fi, err := e.Info()
-		if err != nil {
-			continue
+		if info, ok := s.Info(id); ok {
+			out = append(out, info)
 		}
-		msgs, err := s.Load(id)
-		if err != nil || len(msgs) == 0 {
-			continue
-		}
-		info := ThreadInfo{
-			ID:       id,
-			Title:    extractTitle(msgs),
-			Messages: len(msgs),
-			Updated:  fi.ModTime(),
-			Tokens:   ComputeTokens(msgs),
-		}
-		out = append(out, info)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Updated.After(out[j].Updated) })
 	return out, nil
+}
+
+// Info summarizes one stored thread, applying the same rules as
+// ListThreads — a missing file or empty history reports not-ok — so the
+// listing and the per-thread path build ThreadInfo through one authority.
+// It exists so callers holding IDs that ListThreads skips structurally
+// (e.g. an orphan's dotted ID) can still summarize those threads.
+func (s *Store) Info(id string) (ThreadInfo, bool) {
+	fi, err := os.Stat(filepath.Join(s.dir, id+".jsonl"))
+	if err != nil {
+		return ThreadInfo{}, false
+	}
+	msgs, err := s.Load(id)
+	if err != nil || len(msgs) == 0 {
+		return ThreadInfo{}, false
+	}
+	title := s.storedTitle(id)
+	if title == "" {
+		title = extractTitle(msgs)
+	}
+	return ThreadInfo{
+		ID:       id,
+		Title:    title,
+		Messages: len(msgs),
+		Updated:  fi.ModTime(),
+		Tokens:   ComputeTokens(msgs),
+	}, true
 }
 
 // ReplaceMessages overwrites the entire message history for a thread.

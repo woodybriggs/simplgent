@@ -103,14 +103,32 @@ type FunctionCall struct {
 	Arguments string `json:"arguments"`
 }
 
+// ChatOption adjusts a ChatStream request without changing its signature.
 type chatRequest struct {
 	Model         string                 `json:"model"`
 	Messages      []Message              `json:"messages"`
 	Tools         []tools.ToolDefinition `json:"tools,omitempty"`
 	Stream        bool                   `json:"stream"`
 	StreamOptions *streamOptions         `json:"stream_options,omitempty"`
+	MaxTokens     *int                   `json:"max_tokens,omitempty"`
 
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+}
+
+// ChatOption mutates a request before it is marshalled. Options keep the
+// ChatStream signature stable as rare knobs (like a completion cap for
+// short, single-shot calls) arrive.
+type ChatOption func(*chatRequest)
+
+// WithMaxTokens caps the completion at n tokens. Used by callers that want a
+// bounded answer (e.g. a thread title) and must not pay for a full-length
+// generation. n <= 0 leaves the server's default.
+func WithMaxTokens(n int) ChatOption {
+	return func(r *chatRequest) {
+		if n > 0 {
+			r.MaxTokens = &n
+		}
+	}
 }
 
 type streamOptions struct {
@@ -226,7 +244,8 @@ func (c *Client) GetModelContextWindow(model string) int {
 // ChatStream streams a chat completion. Canceling ctx aborts the request and
 // closes the returned channel. reasoningEffort ("low", "medium", "high") asks
 // a reasoning model to think first; empty leaves the server's default.
-func (c *Client) ChatStream(ctx context.Context, model string, messages []Message, toolDefs []tools.ToolDefinition, threadID, reasoningEffort string) (<-chan StreamChunk, error) {
+// opts adjust the request (see ChatOption).
+func (c *Client) ChatStream(ctx context.Context, model string, messages []Message, toolDefs []tools.ToolDefinition, threadID, reasoningEffort string, opts ...ChatOption) (<-chan StreamChunk, error) {
 	req := chatRequest{
 		Model:           model,
 		Messages:        messages,
@@ -234,6 +253,9 @@ func (c *Client) ChatStream(ctx context.Context, model string, messages []Messag
 		Stream:          true,
 		StreamOptions:   &streamOptions{IncludeUsage: true},
 		ReasoningEffort: reasoningEffort,
+	}
+	for _, opt := range opts {
+		opt(&req)
 	}
 
 	body, err := json.Marshal(req)

@@ -112,7 +112,7 @@ func TestSidebarUpdateNotEmittedWhenClean(t *testing.T) {
 // sections are root-keyed) and pass through otherwise unchanged.
 func TestForwardChildEventRestampsSidebarUpdate(t *testing.T) {
 	in := StreamEvent{Type: "sidebar_update", ThreadID: "root-abc.child-def", Result: `{"sections":[],"delegates":[]}`}
-	out, ok := forwardChildEvent(in)
+	out, ok := (&System{}).forwardChildEvent(in)
 	if !ok {
 		t.Fatal("sidebar_update should be forwarded")
 	}

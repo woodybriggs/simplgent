@@ -74,7 +74,7 @@ type swapInfo struct {
 
 // StreamEvent is emitted by HandleMessage for each meaningful occurrence.
 type StreamEvent struct {
-	Type string `json:"type"` // text, thinking, tool_call, tool_result, approval_request, plan_update, sidebar_update, usage, turn_end, done, error, canceled, agent_swap
+	Type string `json:"type"` // text, thinking, tool_call, tool_result, approval_request, plan_update, sidebar_update, thread_title_update, usage, turn_end, done, error, canceled, agent_swap
 
 	Content    string `json:"content,omitempty"`
 	ToolCallID string `json:"tool_call_id,omitempty"`
@@ -83,6 +83,7 @@ type StreamEvent struct {
 	Result     string `json:"result,omitempty"`
 	Agent      string `json:"agent,omitempty"`
 	ThreadID   string `json:"thread_id,omitempty"`
+	Title      string `json:"title,omitempty"` // thread_title_update
 	Error      string `json:"error,omitempty"`
 
 	Approval *ApprovalRequest `json:"approval,omitempty"` // approval_request
@@ -97,12 +98,14 @@ type System struct {
 	tools               *tools.Registry
 	llm                 *llm.Client
 	store               *store.Store
-	kv                  *kv.Store // durable KV backing the Lua `kv` module
-	approvals           approvals // tool calls waiting on the user
+	kv                  *kv.Store     // durable KV backing the Lua `kv` module
+	rootFlags           *rootRegistry // durable root registry (orphan_thread): dotted IDs flagged as conversation roots
+	approvals           approvals     // tool calls waiting on the user
 	lua                 markdown.LuaRunner
 	logWriter           io.Writer
 	threads             *ThreadManager
 	eventLogs           EventLogStore   // per-thread EventLog registry (design §4.4): inbox today; notifications + cross-thread next
+	qSeen               sync.Map        // in-process dedupe for question/answer delivery (questions.go): reconcile must not re-queue what ask/reply already appended
 	taskClassifier      *taskClassifier // system:1 agent driving auto-compaction (nil = disabled)
 	compactionThreshold float64         // fraction of context window to trigger compaction hints (default 0.20)
 
@@ -111,6 +114,11 @@ type System struct {
 	sidebarMu       sync.Mutex
 	sidebarSections map[string]map[string]string
 	sidebarDirty    map[string]map[string]bool
+
+	// Auto-title generation: single-flight guard per root thread (title.go).
+	titleMu       sync.Mutex
+	titleInFlight map[string]bool
+	autoTitle     bool // background title generation; enabled by NewSystem, off in bare literals (tests)
 }
 
 // taskClassifier holds a system:1 agent used to detect natural task-completion
@@ -125,6 +133,9 @@ type taskClassifier struct {
 // (nobody reading, e.g. delegated tasks), the event is dropped rather
 // than blocking the runLoop goroutine.
 func sendEvent(events chan<- StreamEvent, event StreamEvent) {
+	// Closed-stream race (see emitBounded): the turn that owned the
+	// channel has ended; dropping is the correct outcome.
+	defer func() { _ = recover() }()
 	select {
 	case events <- event:
 	default:
@@ -142,6 +153,11 @@ func sendEvent(events chan<- StreamEvent, event StreamEvent) {
 // wedged consumer is diagnosable instead of silent. The EventLog/wake
 // input plane is a different plane and never routes through here.
 func (s *System) emitBounded(events chan StreamEvent, event StreamEvent) {
+	// send on a closed channel panics even in a select with default;
+	// an out-of-band emitter (title generation, title.go) can race
+	// runTurn's close(events). The consumer is gone — drop the event,
+	// the TUI poll repairs the view.
+	defer func() { _ = recover() }()
 	select {
 	case events <- event:
 		return
@@ -207,12 +223,14 @@ func NewSystem(baseDir string, storeDir string, logWriter io.Writer) (*System, e
 	agentsDir := filepath.Join(baseDir, "agents")
 
 	s := &System{
-		baseDir:   baseDir,
-		agents:    make(map[string]string),
-		tools:     tools.NewRegistry(),
-		llm:       llm.NewClient("/tmp/simpllm.sock"),
-		lua:       luaRunner{},
-		logWriter: logWriter,
+		baseDir:       baseDir,
+		agents:        make(map[string]string),
+		tools:         tools.NewRegistry(),
+		llm:           llm.NewClient("/tmp/simpllm.sock"),
+		lua:           luaRunner{},
+		logWriter:     logWriter,
+		titleInFlight: make(map[string]bool),
+		autoTitle:     true,
 	}
 
 	// Load simplgent.config.lua if present — determines default_agent.
@@ -247,6 +265,11 @@ func NewSystem(baseDir string, storeDir string, logWriter io.Writer) (*System, e
 	}
 	s.kv = kvStore
 	importLegacyBoards(s.kv, storeDir)
+	s.rootFlags = newRootRegistry()
+	if err := s.loadRootFlags(); err != nil {
+		s.Close()
+		return nil, fmt.Errorf("loading root registry: %w", err)
+	}
 	s.threads = NewThreadManager(s)
 
 	if err := s.scanTools(); err != nil {
@@ -304,7 +327,7 @@ func NewSystem(baseDir string, storeDir string, logWriter io.Writer) (*System, e
 
 	// Inject dynamic agent name enums into task and swap tools.
 	agentNames := s.AgentNames()
-	for _, name := range []string{"do_task", "delegate_task", "swap_agent"} {
+	for _, name := range []string{"do_task", "delegate_task", "swap_agent", "summon_agent"} {
 		if t, ok := s.tools.Get(name); ok {
 			if arg, ok := t.Args["agent"]; ok {
 				arg.Enum = agentNames
@@ -361,11 +384,16 @@ func (s *System) scanTools() error {
 	// execution is thread-bound — see registerPlanTool/execPlan).
 	s.registerPlanTool()
 
+	// Register the `update_thread_title` tool (in code, not tools/*.md —
+	// it re-stamps the root thread via root_thread_id; see title.go).
+	s.registerTitleTool()
+
 	// Inject dynamic agent name enums into task and swap tools.
 	agentNames := s.AgentNames()
 	taskTools := []string{
 		"do_task",
 		"delegate_task",
+		"summon_agent",
 		"swap_agent",
 	}
 
@@ -471,7 +499,7 @@ Task statuses: pending, in_progress, blocked, done, failed, cancelled.
 // return an error so the dispatch reports "Error: ..." to the LLM and
 // skips the plan_update emission.
 func (s *System) execPlan(threadID string, args map[string]any) (string, error) {
-	return s.runPlan(rootThreadID(threadID), threadID, args)
+	return s.runPlan(s.RootOf(threadID), threadID, args)
 }
 
 // scanAgents reloads all agents from the agents/ directory.
@@ -585,22 +613,23 @@ func (s *System) registerDecisionTool(name string, fm *markdown.FrontMatter, pre
 }
 
 // compactThread summarizes older messages and rewrites the thread history,
-// keeping the last keepLast messages. Returns a human-readable result and the
-// rebuilt in-memory message slice. If compaction isn't needed, returns the
-// current history unchanged.
+// keeping the last keepLast messages. Returns a human-readable result, the
+// compaction summary (empty when compaction was skipped), and the rebuilt
+// in-memory message slice. If compaction isn't needed, returns the current
+// history unchanged with an empty summary.
 // ctx is the turn's context (F11/P0-3): compaction is cancellable with the
 // turn and additionally bounded by compactionTimeout, instead of running on
 // context.Background() where a hung summarizer parked the loop forever.
-func (s *System) compactThread(ctx context.Context, threadID, agentName, model string, keepLast int, focus string) (string, []llm.Message, error) {
+func (s *System) compactThread(ctx context.Context, threadID, agentName, model string, keepLast int, focus string) (string, string, []llm.Message, error) {
 	fullHistory, err := s.store.Load(threadID)
 	if err != nil {
-		return "", nil, fmt.Errorf("loading history: %w", err)
+		return "", "", nil, fmt.Errorf("loading history: %w", err)
 	}
 	if len(fullHistory) <= keepLast {
 		tokens := store.EstimateTokens(fullHistory)
 		result := fmt.Sprintf("Conversation is already short enough (%d messages, ~%d tokens). No compaction needed.", len(fullHistory), tokens)
 		s.logMsg("[AGENT:%s] compact skipped: %s", agentName, result)
-		return result, rebuildMessages(fullHistory), nil
+		return result, "", rebuildMessages(fullHistory), nil
 	}
 
 	cutoff := len(fullHistory) - keepLast
@@ -623,7 +652,7 @@ func (s *System) compactThread(ctx context.Context, threadID, agentName, model s
 	if conv.Len() == 0 {
 		result := fmt.Sprintf("No text content to summarize (%d messages, ~%d tokens).", len(fullHistory), store.EstimateTokens(fullHistory))
 		s.logMsg("[AGENT:%s] compact skipped: %s", agentName, result)
-		return result, rebuildMessages(fullHistory), nil
+		return result, "", rebuildMessages(fullHistory), nil
 	}
 
 	summaryUser := fmt.Sprintf("Summarize the following conversation history. Preserve:\n- Key decisions and their rationale\n- File paths, function names, and technical specifics\n- Open questions and pending tasks\n- Important constraints or requirements\n\nBe concise but complete. This summary will replace the original messages.\n\n---\n\n%s", conv.String())
@@ -643,14 +672,14 @@ func (s *System) compactThread(ctx context.Context, threadID, agentName, model s
 	defer cancel()
 	ch, err := s.llm.ChatStream(cctx, model, summaryMsgs, nil, threadID, "")
 	if err != nil {
-		return "", nil, fmt.Errorf("calling LLM for summarization: %w", err)
+		return "", "", nil, fmt.Errorf("calling LLM for summarization: %w", err)
 	}
 	var summary strings.Builder
 	for chunk := range ch {
 		// P0-5: never rewrite history from a truncated summary stream —
 		// an empty or partial summary would silently erase the thread.
 		if chunk.Err != nil {
-			return "", nil, fmt.Errorf("summarization stream: %w", chunk.Err)
+			return "", "", nil, fmt.Errorf("summarization stream: %w", chunk.Err)
 		}
 		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
 			summary.WriteString(chunk.Choices[0].Delta.Content)
@@ -659,7 +688,7 @@ func (s *System) compactThread(ctx context.Context, threadID, agentName, model s
 	if err := cctx.Err(); err != nil {
 		// Cancelled or timed out mid-summary: never rewrite history with a
 		// truncated summary — report the failure, keep the thread intact.
-		return "", nil, fmt.Errorf("summarization interrupted: %w", err)
+		return "", "", nil, fmt.Errorf("summarization interrupted: %w", err)
 	}
 
 	summaryText := fmt.Sprintf(store.CompactionPrefix+" — older messages were compacted]\n%s\n[/Conversation Summary]", summary.String())
@@ -675,14 +704,14 @@ func (s *System) compactThread(ctx context.Context, threadID, agentName, model s
 	newHistory = append(newHistory, recentMessages...)
 
 	if err := s.store.ReplaceMessages(threadID, newHistory); err != nil {
-		return "", nil, fmt.Errorf("rewriting history: %w", err)
+		return "", "", nil, fmt.Errorf("rewriting history: %w", err)
 	}
 
 	tokensBefore := store.EstimateTokens(fullHistory)
 	tokensAfter := store.EstimateTokens(newHistory)
 	s.logMsg("[AGENT:%s] <- compact: %d -> %d messages, ~%d -> ~%d tokens", agentName, len(fullHistory), len(newHistory), tokensBefore, tokensAfter)
 	result := fmt.Sprintf("Compacted: %d messages -> %d messages. ~%d tokens -> ~%d tokens. Summary plus %d recent messages preserved.", len(fullHistory), len(newHistory), tokensBefore, tokensAfter, len(recentMessages))
-	return result, rebuildMessages(newHistory), nil
+	return result, summary.String(), rebuildMessages(newHistory), nil
 }
 
 // rebuildMessages converts stored messages back to LLM messages.
@@ -762,8 +791,9 @@ func (s *System) classifyTaskComplete(task, message, threadID string) bool {
 // maybeAutoCompact checks whether auto-compaction should run at this natural
 // break: the classifier must be configured, context usage must be above the
 // soft threshold, and the classifier must signal task completion. Returns the
-// (possibly rebuilt) message slice.
-func (s *System) maybeAutoCompact(ctx context.Context, threadID, agentName, model, task, message string, promptTokens int, messages []llm.Message) []llm.Message {
+// (possibly rebuilt) message slice. A successful compaction refreshes the
+// thread title from the summary (emit is the turn's event sink).
+func (s *System) maybeAutoCompact(ctx context.Context, threadID, agentName, model, task, message string, promptTokens int, messages []llm.Message, emit func(StreamEvent)) []llm.Message {
 	if s.taskClassifier == nil {
 		return messages
 	}
@@ -778,11 +808,12 @@ func (s *System) maybeAutoCompact(ctx context.Context, threadID, agentName, mode
 		return messages
 	}
 	s.logMsg("[AUTO-COMPACT] task completion signal at ~%d tokens, compacting thread %s", promptTokens, shortID(threadID))
-	_, newMsgs, err := s.compactThread(ctx, threadID, agentName, model, 10, "recent task activity")
+	_, summary, newMsgs, err := s.compactThread(ctx, threadID, agentName, model, 10, "recent task activity")
 	if err != nil {
 		s.logMsg("[AUTO-COMPACT] compaction failed: %v", err)
 		return messages
 	}
+	s.maybeRefreshTitleAfterCompaction(threadID, model, summary, emit)
 	return newMsgs
 }
 
@@ -800,9 +831,35 @@ type AgentInfo struct {
 	File string `json:"file"`
 }
 
-// ListThreads returns the stored root threads, most recent first.
+// ListThreads returns the stored root threads, most recent first. An
+// orphaned thread keeps its dotted ID, which store.ListThreads skips as a
+// child thread, so registry-confirmed orphans are merged back in here —
+// this is the one place that knows both rules (store's structural filter
+// and the registry's exception), which keeps either rule from having to
+// learn about the other.
 func (s *System) ListThreads() ([]store.ThreadInfo, error) {
-	return s.store.ListThreads()
+	threads, err := s.store.ListThreads()
+	if err != nil {
+		return nil, err
+	}
+	if s.rootFlags == nil {
+		return threads, nil // bare-literal System (tests): no registry, no orphans
+	}
+	for _, id := range s.rootFlags.All() {
+		if !strings.Contains(id, ".") {
+			continue // dotless root: already in the store listing
+		}
+		if info, ok := s.store.Info(id); ok {
+			threads = append(threads, info)
+		}
+		// Flag without a usable file (deleted thread): skip, same as the store.
+	}
+	// Re-sort so merged orphans interleave by recency; a stable sort on an
+	// already-sorted list leaves it untouched.
+	sort.SliceStable(threads, func(i, j int) bool {
+		return threads[i].Updated.After(threads[j].Updated)
+	})
+	return threads, nil
 }
 
 // LoadThread returns a thread's stored history, for display when resuming.
@@ -889,9 +946,9 @@ func (s *System) logFor(threadID string) *EventLog {
 // rootLog resolves the owning conversation's inbox for any thread ID —
 // the one place that knows child IDs share the root's inbox (design §4.4).
 // QueueMessage, DrainQueued, ThreadBusy, and the server's resume check all
-// normalize through it instead of repeating logFor(rootThreadID(...)).
+// normalize through it instead of repeating logFor(RootOf(...)).
 func (s *System) rootLog(threadID string) *EventLog {
-	return s.logFor(rootThreadID(threadID))
+	return s.logFor(s.RootOf(threadID))
 }
 
 // hasWakeableWork reports whether threadID's root still has work the server
@@ -1094,6 +1151,9 @@ func (s *System) DrainQueued(threadID string) string {
 // main-bus guard) provides inbox isolation: a child loop drains its own
 // log, which never holds root-keyed work.
 func (s *System) foldOwnLog(threadID string, messages *[]llm.Message) bool {
+	// Re-surface durable questions first so this same drain picks them
+	// up: a restart lost the in-memory delivery event (questions.go).
+	s.reconcileQuestions(threadID)
 	evs := s.logFor(threadID).Drain()
 	if len(evs) == 0 {
 		return false
@@ -1102,6 +1162,8 @@ func (s *System) foldOwnLog(threadID string, messages *[]llm.Message) bool {
 	notifCount := 0
 	nl := string([]byte{10}) // line terminator for folded message blocks
 	var notifSB, crossSB strings.Builder
+	var qSB strings.Builder
+	var markTarget, markAsker []string
 	for _, ev := range evs {
 		switch ev.Kind {
 		case EventUserMessage:
@@ -1117,6 +1179,17 @@ func (s *System) foldOwnLog(threadID string, messages *[]llm.Message) bool {
 					fmt.Fprintf(&crossSB, "[Task %s] completed: %s%s", shortID(ev.From), c.Content, nl)
 				} else {
 					fmt.Fprintf(&crossSB, "[Cross-thread from %s] %s%s", shortID(ev.From), c.Content, nl)
+				}
+			}
+		case EventQuestion:
+			if q := ev.Question; q != nil {
+				switch {
+				case q.Answer != "" && q.From == threadID:
+					fmt.Fprintf(&qSB, "[Answer to your question %s from %s] %s%s", q.ID, shortID(q.AnsweredBy), q.Answer, nl)
+					markAsker = append(markAsker, q.ID)
+				case q.Answer == "" && q.To == threadID:
+					fmt.Fprintf(&qSB, "[Question from %s] %s (question id: %s — answer it with reply_to)%s", shortID(q.From), q.Text, q.ID, nl)
+					markTarget = append(markTarget, q.ID)
 				}
 			}
 		}
@@ -1153,7 +1226,24 @@ func (s *System) foldOwnLog(threadID string, messages *[]llm.Message) bool {
 		})
 		*messages = append(*messages, llm.Message{Role: "user", Content: crossSB.String()})
 	}
-	return len(userMsgs) > 0 || notifCount > 0 || crossSB.Len() > 0
+	if qSB.Len() > 0 {
+		s.logMsg("[AGENT] injecting question event(s)")
+		s.store.Append(threadID, store.StoredMessage{
+			Role:    "user",
+			Content: store.PartsFromUser(qSB.String()),
+		})
+		*messages = append(*messages, llm.Message{Role: "user", Content: qSB.String()})
+	}
+	// Durable fold marks come after the store appends: a crash between
+	// them costs a duplicate on restart, never a lost question — the
+	// cheaper failure direction.
+	for _, id := range markTarget {
+		s.markQuestionFolded(id, true)
+	}
+	for _, id := range markAsker {
+		s.markQuestionFolded(id, false)
+	}
+	return len(userMsgs) > 0 || notifCount > 0 || crossSB.Len() > 0 || qSB.Len() > 0
 }
 
 func (s *System) runLoop(ctx context.Context, userMessage string, threadID string, events chan StreamEvent, eventsActive *atomic.Bool, entry runEntry, initialAgent ...string) (result string, err error) {
@@ -1276,7 +1366,9 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		})
 	}
 
+	titleKicked := false // auto-title kicked this runLoop (first user msg of a new root thread)
 	swapCount := 0
+	askCount := 0           // questions sent this turn (per-turn ask_agent budget)
 	toolRounds := 0         // tool rounds completed this turn, for compact_every
 	emptyNudges := 0        // consecutive empty completions nudged so far in this turn
 	contextLenCompacts := 0 // forced compactions after context-length errors this runLoop call
@@ -1301,7 +1393,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 	// Root-only behavior keys off the thread ID (design §4.6): the bus
 	// flag is gone, so "am I the root loop?" is now explicit.
-	isRoot := rootThreadID(threadID) == threadID
+	isRoot := s.IsRootThread(threadID)
 	firstPass := true
 	for {
 		if ctx.Err() != nil {
@@ -1335,14 +1427,26 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 		s.logMsg("[AGENT] agent=%s model=%s", agent.Name, agent.Model)
 
+		// First message of a brand-new root thread that has no title yet:
+		// kick auto-title generation once (title.go). ThreadTitle's
+		// ("", "") contract means "no sidecar" — an existing auto or
+		// explicit title is left alone here; compaction refreshes the
+		// auto case below.
+		if s.autoTitle && entry == entryNew && !titleKicked && threadID == s.RootOf(threadID) {
+			if _, source := s.store.ThreadTitle(threadID); source == "" {
+				titleKicked = true
+				s.maybeAutoTitle(threadID, agent.Model, userMessage, emit)
+			}
+		}
+
 		// Build tool defs: task tools + swap_agent + reload + agent's own tools.
 		// Child threads (bus != nil) cannot delegate or spawn tasks — only the root thread can.
 		// Agents may also list builtins in their own tools; skip names already
 		// added, since some upstreams reject duplicate tool names.
 		var toolDefs []tools.ToolDefinition
 		seenTools := make(map[string]bool)
-		for _, builtin := range []string{"do_task", "delegate_task", "check_task", "await_task", "stop_task", "list_tasks", "compact_history", "swap_agent", "reload", "plan"} {
-			if !isRoot && (builtin == "do_task" || builtin == "delegate_task" || builtin == "check_task" || builtin == "await_task" || builtin == "stop_task" || builtin == "list_tasks" || builtin == "compact_history") {
+		for _, builtin := range []string{"do_task", "delegate_task", "summon_agent", "ask_agent", "reply_to", "check_task", "await_task", "stop_task", "orphan_thread", "list_tasks", "compact_history", "swap_agent", "reload", "plan", "update_thread_title"} {
+			if !isRoot && (builtin == "do_task" || builtin == "delegate_task" || builtin == "check_task" || builtin == "await_task" || builtin == "stop_task" || builtin == "orphan_thread" || builtin == "list_tasks" || builtin == "compact_history") {
 				continue
 			}
 			if t, ok := s.tools.Get(builtin); ok {
@@ -1377,10 +1481,11 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		// must never fail the turn.
 		compacted := false
 		if promptTokens > int(float64(ctxWindow)*hardCompactPct) {
-			if _, newMsgs, cerr := s.compactThread(ctx, threadID, currentAgentName, agent.Model, 10, "context window nearly full"); cerr == nil {
+			if _, summary, newMsgs, cerr := s.compactThread(ctx, threadID, currentAgentName, agent.Model, 10, "context window nearly full"); cerr == nil {
 				s.logMsg("[AGENT] hard compaction for thread %s: ~%d / %d tokens before compaction", shortID(threadID), promptTokens, ctxWindow)
 				messages = newMsgs
 				compacted = true
+				s.maybeRefreshTitleAfterCompaction(threadID, agent.Model, summary, emit)
 			} else {
 				s.logMsg("[AGENT] hard compaction failed, falling back to hint: %v", cerr)
 			}
@@ -1419,9 +1524,10 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				contextLenCompacts++
 				if contextLenCompacts > maxContextLenCompacts {
 					s.logMsg("[AGENT] context-length error persisted after %d forced compaction(s); surfacing to the exit gate", maxContextLenCompacts)
-				} else if _, newMsgs, cerr := s.compactThread(ctx, threadID, currentAgentName, agent.Model, 10, "context length exceeded by the model"); cerr == nil {
+				} else if _, summary, newMsgs, cerr := s.compactThread(ctx, threadID, currentAgentName, agent.Model, 10, "context length exceeded by the model"); cerr == nil {
 					s.logMsg("[AGENT] context-length error forced compaction for thread %s", shortID(threadID))
 					messages = newMsgs
+					s.maybeRefreshTitleAfterCompaction(threadID, agent.Model, summary, emit)
 					// promptTokens predates the compaction; zero it so the
 					// hard/soft thresholds re-learn it from the next
 					// response instead of compacting again on a stale
@@ -1571,7 +1677,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 			})
 
 			// Auto-compaction at natural breaks: a final result was produced.
-			messages = s.maybeAutoCompact(ctx, threadID, currentAgentName, agent.Model, userMessage, content.String(), promptTokens, messages)
+			messages = s.maybeAutoCompact(ctx, threadID, currentAgentName, agent.Model, userMessage, content.String(), promptTokens, messages, emit)
 
 			// Messages queued during the turn start the next response turn
 			// in this same loop: a second concurrent runLoop would race on
@@ -1696,7 +1802,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 
 				// Forward child events to parent. A consult is part of this
 				// turn, so canceling the turn cancels the consulted agent too.
-				if !forwardUntilDone(ctx, managed, emit) {
+				if !s.forwardUntilDone(ctx, managed, emit) {
 					managed.Cancel()
 					s.storeCanceledToolResult(threadID, tc.ID, emit)
 					return canceled()
@@ -1770,6 +1876,147 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				s.store.Append(threadID, store.StoredMessage{
 					Role:    "tool",
 					Content: store.PartsFromToolResult(tc.ID, result),
+				})
+
+			case "summon_agent":
+				var args struct {
+					Agent string `json:"agent"`
+					Task  string `json:"task"`
+					Label string `json:"label"`
+				}
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
+				s.logMsg("[AGENT:%s] -> summon_agent(%s) label=%q: %s", currentAgentName, args.Agent, args.Label, truncate(args.Task, 150))
+				emit(StreamEvent{
+					Type:       "tool_call",
+					ToolCallID: tc.ID,
+					ToolName:   tc.Function.Name,
+					Arguments:  tc.Function.Arguments,
+				})
+
+				// Fire-and-forget peer root (thread topology): ParentID
+				// stays "" — the summoned root is not a child of this
+				// thread — while notifyID routes its completion
+				// notification to the summoner's root inbox.
+				managed := s.threads.SpawnSummoned(args.Task, args.Agent, s.RootOf(threadID))
+
+				result := fmt.Sprintf("Summoned agent %q as a new root thread. Thread ID: %s", args.Agent, managed.ID)
+				if args.Label != "" {
+					result += fmt.Sprintf(" (label: %s)", args.Label)
+				}
+				s.logMsg("[AGENT:%s] <- summon_agent(%s) root=%s", currentAgentName, args.Agent, shortID(managed.ID))
+
+				emit(StreamEvent{
+					Type:       "tool_result",
+					ToolCallID: tc.ID,
+					Result:     result,
+				})
+
+				messages = append(messages, llm.Message{
+					Role:       "tool",
+					Content:    result,
+					ToolCallID: tc.ID,
+				})
+				s.store.Append(threadID, store.StoredMessage{
+					Role:    "tool",
+					Content: store.PartsFromToolResult(tc.ID, result),
+				})
+
+			case "ask_agent":
+				var args struct {
+					Target   string `json:"target"`
+					Question string `json:"question"`
+				}
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
+				s.logMsg("[AGENT:%s] -> ask_agent(%s): %s", currentAgentName, shortID(args.Target), truncate(args.Question, 150))
+				emit(StreamEvent{
+					Type:       "tool_call",
+					ToolCallID: tc.ID,
+					ToolName:   tc.Function.Name,
+					Arguments:  tc.Function.Arguments,
+				})
+
+				// Ask budget (maxAsksPerTurn) and validation (root gate,
+				// target, size) are decided here — the one seam where the
+				// ask tool result is produced — so every failure gives the
+				// model an actionable result instead of a dead turn, and a
+				// rejected call never spends budget.
+				askResult := ""
+				switch {
+				case askCount+1 > maxAsksPerTurn:
+					askResult = fmt.Sprintf(
+						"ask_agent rejected: per-turn ask limit (%d) reached; finish the turn without asking more questions.",
+						maxAsksPerTurn)
+					s.logMsg("[AGENT] ask_agent(%s) rejected: ask budget (%d) exhausted", shortID(args.Target), maxAsksPerTurn)
+				default:
+					res, aerr := s.askAgent(threadID, args.Target, args.Question)
+					if aerr != nil {
+						askResult = fmt.Sprintf("ask_agent failed: %v", aerr)
+						s.logMsg("[AGENT] ask_agent(%s) failed: %v", shortID(args.Target), aerr)
+					} else {
+						askResult = res
+						askCount++
+						s.logMsg("[AGENT] <- ask_agent(%s) ok: %s", shortID(args.Target), truncate(res, 150))
+					}
+				}
+				emit(StreamEvent{
+					Type:       "tool_result",
+					ToolCallID: tc.ID,
+					Result:     askResult,
+				})
+				messages = append(messages, llm.Message{
+					Role:       "tool",
+					Content:    askResult,
+					ToolCallID: tc.ID,
+				})
+				s.store.Append(threadID, store.StoredMessage{
+					Role:    "tool",
+					Content: store.PartsFromToolResult(tc.ID, askResult),
+				})
+
+			case "reply_to":
+				var args struct {
+					QuestionID string `json:"question_id"`
+					Answer     string `json:"answer"`
+				}
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
+				s.logMsg("[AGENT:%s] -> reply_to(%s)", currentAgentName, args.QuestionID)
+				emit(StreamEvent{
+					Type:       "tool_call",
+					ToolCallID: tc.ID,
+					ToolName:   tc.Function.Name,
+					Arguments:  tc.Function.Arguments,
+				})
+
+				replyResult := ""
+				if res, rerr := s.replyTo(threadID, args.QuestionID, args.Answer); rerr != nil {
+					replyResult = fmt.Sprintf("reply_to failed: %v", rerr)
+					s.logMsg("[AGENT] reply_to(%s) failed: %v", args.QuestionID, rerr)
+				} else {
+					replyResult = res
+					s.logMsg("[AGENT] <- reply_to(%s) ok: %s", args.QuestionID, truncate(res, 150))
+				}
+				emit(StreamEvent{
+					Type:       "tool_result",
+					ToolCallID: tc.ID,
+					Result:     replyResult,
+				})
+				messages = append(messages, llm.Message{
+					Role:       "tool",
+					Content:    replyResult,
+					ToolCallID: tc.ID,
+				})
+				s.store.Append(threadID, store.StoredMessage{
+					Role:    "tool",
+					Content: store.PartsFromToolResult(tc.ID, replyResult),
 				})
 
 			case "check_task":
@@ -1851,7 +2098,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 						managed.ActivateEvents()
 						// On cancel, stop waiting but leave the background
 						// task running: it was not started by this turn.
-						if !forwardUntilDone(ctx, managed, emit) {
+						if !s.forwardUntilDone(ctx, managed, emit) {
 							s.storeCanceledToolResult(threadID, tc.ID, emit)
 							return canceled()
 						}
@@ -1922,6 +2169,41 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					Content: store.PartsFromToolResult(tc.ID, result),
 				})
 
+			case "orphan_thread":
+				var args struct {
+					ThreadID string `json:"thread_id"`
+				}
+				if err := parseToolArgs(tc.Function.Name, tc.Function.Arguments, &args); err != nil {
+					messages = append(messages, s.invalidToolArgsResult(threadID, tc, err, emit))
+					continue
+				}
+				s.logMsg("[AGENT:%s] -> orphan_thread(%s)", currentAgentName, shortID(args.ThreadID))
+				emit(StreamEvent{
+					Type:       "tool_call",
+					ToolCallID: tc.ID,
+					ToolName:   tc.Function.Name,
+					Arguments:  tc.Function.Arguments,
+				})
+
+				result := s.orphanThread(threadID, args.ThreadID)
+				s.logMsg("[AGENT:%s] <- orphan_thread(%s): %s", currentAgentName, shortID(args.ThreadID), truncate(result, 100))
+
+				emit(StreamEvent{
+					Type:       "tool_result",
+					ToolCallID: tc.ID,
+					Result:     result,
+				})
+
+				messages = append(messages, llm.Message{
+					Role:       "tool",
+					Content:    result,
+					ToolCallID: tc.ID,
+				})
+				s.store.Append(threadID, store.StoredMessage{
+					Role:    "tool",
+					Content: store.PartsFromToolResult(tc.ID, result),
+				})
+
 			case "list_tasks":
 				s.logMsg("[AGENT:%s] -> list_tasks()", currentAgentName)
 				emit(StreamEvent{
@@ -1972,12 +2254,13 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				})
 
 				var result string
-				compacted, newMsgs, cerr := s.compactThread(ctx, threadID, currentAgentName, agent.Model, args.KeepLast, args.Focus)
+				compacted, summary, newMsgs, cerr := s.compactThread(ctx, threadID, currentAgentName, agent.Model, args.KeepLast, args.Focus)
 				if cerr != nil {
 					result = cerr.Error()
 				} else {
 					result = compacted
 					messages = newMsgs
+					s.maybeRefreshTitleAfterCompaction(threadID, agent.Model, summary, emit)
 				}
 
 				emit(StreamEvent{
@@ -2069,7 +2352,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 				}
 				toolArgs["thread_meta"] = map[string]any{
 					"thread_id":      threadID,
-					"root_thread_id": rootThreadID(threadID),
+					"root_thread_id": s.RootOf(threadID),
 					"agent":          currentAgentName,
 					"tool":           tc.Function.Name,
 				}
@@ -2128,6 +2411,13 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					s.emitPlanUpdate(threadID, emit)
 				}
 
+				// thread_title_update: after a successful explicit
+				// `update_thread_title` call, re-emit the stored root title
+				// so sidebars re-render (auto-generation emits its own).
+				if tc.Function.Name == "update_thread_title" && allowed && execErr == nil {
+					s.emitTitleUpdate(threadID, emit)
+				}
+
 				// sidebar_update: after any tool call that dirtied its
 				// sidebar section (require("sidebar") writes mark the pair),
 				// broadcast the whole-snapshot for the root. The dirty flag
@@ -2158,7 +2448,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		if len(toolCalls) > 0 && swapRequest == nil && agent.CompactEvery > 0 {
 			toolRounds++
 			if toolRounds%agent.CompactEvery == 0 {
-				newMsgs, ok, cerr := s.compactTurn(ctx, threadID, currentAgentName, agent.Model, userMessage)
+				newMsgs, summary, ok, cerr := s.compactTurn(ctx, threadID, currentAgentName, agent.Model, userMessage)
 				switch {
 				case ctx.Err() != nil:
 					return canceled()
@@ -2166,6 +2456,11 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 					s.logMsg("[AGENT:%s] compact_turn failed, keeping raw messages: %v", currentAgentName, cerr)
 				case ok:
 					messages = newMsgs
+					// Compaction folds away the history the sidebar title
+					// was generated from — refresh it from the compaction
+					// summary (maybeRefreshTitleAfterCompaction gates autoTitle;
+					// maybeAutoTitle gates child threads and explicit titles).
+					s.maybeRefreshTitleAfterCompaction(threadID, agent.Model, summary, emit)
 				}
 			}
 		}
@@ -2174,7 +2469,7 @@ func (s *System) runLoop(ctx context.Context, userMessage string, threadID strin
 		// just finished. Classify the latest tool result.
 		if len(toolCalls) > 0 {
 			lastMsg := messages[len(messages)-1].Content
-			messages = s.maybeAutoCompact(ctx, threadID, currentAgentName, agent.Model, userMessage, lastMsg, promptTokens, messages)
+			messages = s.maybeAutoCompact(ctx, threadID, currentAgentName, agent.Model, userMessage, lastMsg, promptTokens, messages, emit)
 		}
 
 		// If a swap was requested, switch agents and continue the outer loop.

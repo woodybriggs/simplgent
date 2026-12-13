@@ -10,8 +10,9 @@ import (
 )
 
 // forwardUntilDone relays a child thread's events until its stream closes.
-// It returns false if ctx is canceled first.
-func forwardUntilDone(ctx context.Context, mt *ManagedThread, emit func(StreamEvent)) bool {
+// It returns false if ctx is canceled first. It is a method so the relay
+// re-stamps key events through the root registry (RootOf).
+func (s *System) forwardUntilDone(ctx context.Context, mt *ManagedThread, emit func(StreamEvent)) bool {
 	for {
 		select {
 		case <-ctx.Done():
@@ -20,7 +21,7 @@ func forwardUntilDone(ctx context.Context, mt *ManagedThread, emit func(StreamEv
 			if !ok {
 				return true
 			}
-			if fwd, ok := forwardChildEvent(event); ok {
+			if fwd, ok := s.forwardChildEvent(event); ok {
 				emit(fwd)
 			}
 		}
@@ -82,14 +83,15 @@ func (s *System) storeCanceledToolResult(threadID, toolCallID string, emit func(
 // parent's turn early; a child error reaches the parent in its tool result.
 // plan_update and sidebar_update are relayed so a delegate's mutations
 // refresh the owning root's sidebar; both are re-stamped onto the root
-// thread below, since plans and sidebar sections are keyed by root
+// thread below, since plans, sidebar sections, and titles are keyed by root
 // (PLAN.md §5, phase-1 delta 3; plan 2445e040).
-func forwardChildEvent(event StreamEvent) (StreamEvent, bool) {
+// It is a method so the re-stamp goes through RootOf, not the structural rule.
+func (s *System) forwardChildEvent(event StreamEvent) (StreamEvent, bool) {
 	switch event.Type {
 	case "tool_call", "tool_result", "approval_request":
 		return event, true
-	case "plan_update", "sidebar_update":
-		event.ThreadID = rootThreadID(event.ThreadID)
+	case "plan_update", "sidebar_update", "thread_title_update":
+		event.ThreadID = s.RootOf(event.ThreadID)
 		return event, true
 	}
 	return event, false

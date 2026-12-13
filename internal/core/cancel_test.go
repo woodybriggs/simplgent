@@ -28,6 +28,7 @@ func newCancelTestSystem(t *testing.T, handler http.HandlerFunc, release <-chan 
 	if err != nil {
 		t.Fatalf("NewSystem: %v", err)
 	}
+	s.autoTitle = false // background title calls would desync the parity mock above
 
 	// Short path: unix sockets cap at ~104 bytes on macOS, and t.TempDir()
 	// paths (which embed the test name) can exceed that.

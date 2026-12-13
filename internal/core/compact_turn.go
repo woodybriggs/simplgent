@@ -28,12 +28,13 @@ const turnSummaryMsgChars = 20000
 // a fresh summary, so the turn's context stays roughly one summary plus one
 // round in size however many tool calls it makes.
 //
-// Returns the rebuilt message slice, or ok=false when there was nothing to
-// compact; callers keep their current messages on ok=false or error.
-func (s *System) compactTurn(ctx context.Context, threadID, agentName, model, task string) ([]llm.Message, bool, error) {
+// Returns the rebuilt message slice, the compaction summary (empty when
+// ok=false), and ok; callers keep their current messages on ok=false or
+// error.
+func (s *System) compactTurn(ctx context.Context, threadID, agentName, model, task string) ([]llm.Message, string, bool, error) {
 	history, err := s.store.Load(threadID)
 	if err != nil {
-		return nil, false, fmt.Errorf("loading history: %w", err)
+		return nil, "", false, fmt.Errorf("loading history: %w", err)
 	}
 
 	// The turn starts at the last stored user message that is not a summary.
@@ -47,7 +48,7 @@ func (s *System) compactTurn(ctx context.Context, threadID, agentName, model, ta
 		}
 	}
 	if start < 0 {
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 	segment := history[start+1:]
 	// The latest round starts at the last assistant message with tool calls.
@@ -61,7 +62,7 @@ func (s *System) compactTurn(ctx context.Context, threadID, agentName, model, ta
 	older, kept := segment[:latest], segment[latest:]
 	// Nothing new to fold: no earlier round, or only the previous summary.
 	if len(older) == 0 || (len(older) == 1 && isSummaryMessage(older[0])) {
-		return nil, false, nil
+		return nil, "", false, nil
 	}
 
 	var conv strings.Builder
@@ -110,29 +111,29 @@ State only what the activity log shows. Never guess, infer or fill in details it
 
 	ch, err := s.llm.ChatStream(ctx, model, msgs, nil, threadID, "")
 	if err != nil {
-		return nil, false, fmt.Errorf("calling LLM for turn summary: %w", err)
+		return nil, "", false, fmt.Errorf("calling LLM for turn summary: %w", err)
 	}
 	var summary strings.Builder
 	for chunk := range ch {
 		// P0-5: never rewrite history from a truncated summary stream —
 		// an empty or partial summary would erase the turn's work.
 		if chunk.Err != nil {
-			return nil, false, fmt.Errorf("turn summary stream: %w", chunk.Err)
+			return nil, "", false, fmt.Errorf("turn summary stream: %w", chunk.Err)
 		}
 		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
 			summary.WriteString(chunk.Choices[0].Delta.Content)
 		}
 	}
 	if ctx.Err() != nil {
-		return nil, false, ctx.Err()
+		return nil, "", false, ctx.Err()
 	}
 	// An empty summary, or one where the model carried on acting instead of
 	// summarizing, would silently erase the turn's work.
 	if strings.TrimSpace(summary.String()) == "" {
-		return nil, false, fmt.Errorf("summarizer returned an empty summary")
+		return nil, "", false, fmt.Errorf("summarizer returned an empty summary")
 	}
 	if looksLikeToolCalls(summary.String()) {
-		return nil, false, fmt.Errorf("summarizer wrote tool calls instead of a summary")
+		return nil, "", false, fmt.Errorf("summarizer wrote tool calls instead of a summary")
 	}
 
 	summaryMsg := store.StoredMessage{
@@ -146,12 +147,12 @@ State only what the activity log shows. Never guess, infer or fill in details it
 	newHistory = append(newHistory, summaryMsg)
 	newHistory = append(newHistory, kept...)
 	if err := s.store.ReplaceMessages(threadID, newHistory); err != nil {
-		return nil, false, fmt.Errorf("rewriting history: %w", err)
+		return nil, "", false, fmt.Errorf("rewriting history: %w", err)
 	}
 
 	s.logMsg("[AGENT:%s] <- compact_turn: %d messages -> 1 summary, ~%d -> ~%d tokens",
 		agentName, len(older), store.EstimateTokens(history), store.EstimateTokens(newHistory))
-	return rebuildMessages(newHistory), true, nil
+	return rebuildMessages(newHistory), summary.String(), true, nil
 }
 
 const (

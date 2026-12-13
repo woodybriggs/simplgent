@@ -90,7 +90,7 @@ func (s *System) GetPlanSnapshot(rootThreadID string) (string, error) {
 // snapshot for the root of threadID. A snapshot failure is logged, not
 // fatal: the TUI's 400ms poll reconcile is the fallback (PLAN.md §5).
 func (s *System) emitPlanUpdate(threadID string, emit func(StreamEvent)) {
-	root := rootThreadID(threadID)
+	root := s.RootOf(threadID)
 	snap, err := s.planSnapshot(root, "")
 	if err != nil {
 		s.logMsg("[PLAN] snapshot failed for root %s: %v", shortID(root), err)

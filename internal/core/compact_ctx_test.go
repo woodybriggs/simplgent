@@ -52,7 +52,7 @@ func TestCompactThreadHonorsCanceledContext(t *testing.T) {
 	type out struct{ err error }
 	done := make(chan out, 1)
 	go func() {
-		_, _, err := s.compactThread(ctx, threadID, "first", "any", 10, "")
+		_, _, _, err := s.compactThread(ctx, threadID, "first", "any", 10, "")
 		done <- out{err}
 	}()
 	select {

@@ -212,7 +212,7 @@ type focusArea int
 
 const (
 	focusChat focusArea = iota
-	focusSidebar
+	focusLeft           // left THREADS tree; the right sidebar is display-only
 	focusInput
 )
 
@@ -279,8 +279,8 @@ type model struct {
 
 	showThinking bool // ctrl+o: expand finished thinking instead of folding it
 
-	focus        focusArea
-	sidebarSelID string // selection anchor for delegate rows; stable across rebuilds
+	focus     focusArea
+	leftSelID string // selection anchor for the left thread tree; stable across rebuilds
 
 	// sidebar is the whole-panel state: markdown sections pushed by tools
 	// plus the derived delegates list, applied from sidebar_update events
@@ -289,7 +289,18 @@ type model struct {
 	sidebar    sidebarSnapshot
 	sidebarSrc string
 
+	// titles maps root thread ID → sidebar title: refreshed wholesale from
+	// the store on the 400ms poll, patched directly by thread_title_update
+	// events (global sidebar state, so they pass the thread guard below).
+	titles map[string]string
+
 	cancel context.CancelFunc // stops the running turn; nil when idle
+
+	// attachedThread is the thread whose turn this view started (set by
+	// sendMessage, cleared by endTurn): its turn-end events must still run
+	// endTurn while another thread is viewed, and switchToThread only
+	// re-attaches the spinner to it.
+	attachedThread string
 
 	// Poll-based turn observability (design §4.8 risk 1): a supervisor
 	// continuation runs with no stream attached to this view — set while the
@@ -329,6 +340,7 @@ func initialModel() *model {
 		logs:       lb,
 		focus:      focusInput,
 		followTail: true,
+		titles:     make(map[string]string),
 	}
 }
 
@@ -372,6 +384,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case pollMsg:
 		m.refreshSidebar()
+		m.refreshTitles()
 		m.refreshApprovals()
 		m.observeBackgroundTurn()
 		return m, pollLater(m.system)
@@ -387,9 +400,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.Type {
 		case tea.KeyCtrlR:
-			if !m.streaming {
-				m.openPicker()
-			}
+			// Thread switching must work mid-turn: the running turn keeps
+			// going in the background while another thread is viewed.
+			m.openPicker()
 			return m, nil
 		case tea.KeyCtrlN:
 			if !m.streaming {
@@ -399,9 +412,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyTab:
 			switch m.focus {
 			case focusChat:
-				m.focus = focusSidebar
+				m.focus = focusLeft
 				m.input.Blur()
-			case focusSidebar:
+			case focusLeft:
 				m.focus = focusInput
 				cmds = append(cmds, m.input.Focus())
 			case focusInput:
@@ -422,14 +435,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.updateViewportContent()
 			return m, nil
 		case tea.KeyUp, tea.KeyDown:
-			if m.focus == focusSidebar {
-				rows := m.sidebarDelegates()
+			if m.focus == focusLeft {
+				rows := m.threadRows()
 				if len(rows) == 0 {
 					return m, nil
 				}
-				// ID-anchored: selIndex is -1 when the anchor row is gone
-				// (its delegate finished); the wrap below handles it.
-				i := m.selIndex(rows)
+				// ID-anchored: leftIndex falls back to the current
+				// thread's row when the anchor is gone (its thread
+				// finished, or the list shrank); the wrap handles -1.
+				i := m.leftIndex(rows)
 				if msg.Type == tea.KeyUp {
 					if i--; i < 0 {
 						i = len(rows) - 1
@@ -437,7 +451,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else if i++; i >= len(rows) {
 					i = 0
 				}
-				m.sidebarSelID = rows[i].ID
+				m.leftSelID = rows[i].ID
 				return m, nil
 			}
 		case tea.KeyEnter:
@@ -474,12 +488,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.sendMessage(text)
 				return m, tick()
 			}
-			if m.focus == focusSidebar {
-				rows := m.sidebarDelegates()
+			if m.focus == focusLeft {
+				rows := m.threadRows()
 				if len(rows) == 0 {
 					return m, nil
 				}
-				i := m.selIndex(rows)
+				i := m.leftIndex(rows)
 				if i < 0 {
 					i = 0
 				}
@@ -540,10 +554,9 @@ func (m *model) updatePicker(msg tea.KeyMsg) tea.Cmd {
 	case "enter":
 		m.picking = false
 		if len(m.threadList) > 0 {
-			if err := m.loadThread(m.threadList[m.pickSel].ID); err != nil {
-				m.err = err
-				m.updateViewportContent()
-			}
+			// switchToThread, not loadThread: the spinner and turn state
+			// must re-attach to the picked thread, not the old one.
+			m.switchToThread(m.threadList[m.pickSel].ID)
 		}
 		m.focus = focusInput
 		return m.input.Focus()
@@ -612,8 +625,15 @@ func (m *model) handleEvent(ev simplgent.StreamEvent) {
 	case "sidebar_update":
 		// Whole-sidebar snapshot keyed to the root thread: replaces the
 		// panel's sections and delegates (plan 2445e040).
-		if m.threadID != "" && simplgent.RootThreadID(m.threadID) == ev.ThreadID {
+		if m.threadID != "" && m.rootOf(m.threadID) == ev.ThreadID {
 			m.applySidebar(ev.Result)
+		}
+	case "thread_title_update":
+		// Titles are keyed by root and stamped root-side, so they apply
+		// regardless of which thread this view is on. An empty ThreadID
+		// is a contract violation — ignore rather than pollute the map.
+		if ev.ThreadID != "" {
+			m.titles[ev.ThreadID] = ev.Title
 		}
 	case "agent_swap":
 		m.agent = ev.Agent
@@ -683,6 +703,12 @@ func (m *model) handleEvent(ev simplgent.StreamEvent) {
 // are not streaming, remember it; when the root goes quiet, reload the
 // history to pick up the continuation's persisted output.
 func (m *model) observeBackgroundTurn() {
+	// A lost done for a turn this view started (stream closed without
+	// one) would strand the attachment and re-attach a later switch to a
+	// dead turn; drop it once its thread is quiet.
+	if m.attachedThread != "" && m.attachedThread != m.threadID && !m.system.ThreadBusy(m.attachedThread) {
+		m.attachedThread = ""
+	}
 	if m.threadID == "" {
 		return
 	}
@@ -707,7 +733,14 @@ func (m *model) refreshSidebar() {
 	if m.threadID == "" {
 		return
 	}
-	m.applySidebar(m.system.GetSidebarSnapshot(simplgent.RootThreadID(m.threadID)))
+	m.applySidebar(m.system.GetSidebarSnapshot(m.rootOf(m.threadID)))
+}
+
+// refreshTitles reloads the root-title map wholesale from the store: the
+// thread_title_update event is the primary path, the 400ms poll covers
+// titles generated while this view was on another thread or idle.
+func (m *model) refreshTitles() {
+	m.titles = m.system.ThreadTitles()
 }
 
 // applySidebar decodes a snapshot payload and replaces the sidebar state.
@@ -725,23 +758,29 @@ func (m *model) applySidebar(raw string) {
 	m.sidebar = snap
 }
 
-// sidebarDelegates returns the running delegates in snapshot order — the
-// rows that ↑↓ and enter act on while the sidebar has focus.
-func (m *model) sidebarDelegates() []sidebarDelegate {
-	rows := make([]sidebarDelegate, 0, len(m.sidebar.Delegates))
-	for _, d := range m.sidebar.Delegates {
-		if d.Status == string(simplgent.StatusRunning) {
-			rows = append(rows, d)
-		}
+// rootOf resolves id to the root of its conversation through the system's
+// root registry (RootOf), falling back to the structural rule for partial
+// test models with no system attached (usage_test). It is the TUI's single
+// root-resolution seam: orphaned roots must stay visible as their own row.
+func (m *model) rootOf(id string) string {
+	if m.system == nil {
+		return simplgent.RootThreadID(id)
 	}
-	return rows
+	return m.system.RootOf(id)
 }
 
-// selIndex returns the position of the selected row in rows, or -1 when
-// the anchored ID is not there (e.g. its delegate finished).
-func (m *model) selIndex(rows []sidebarDelegate) int {
-	for i, d := range rows {
-		if d.ID == m.sidebarSelID {
+// leftIndex returns the position of the anchored row in the left thread
+// tree, falling back to the current thread's row when the anchor is gone
+// (its thread finished, or the list shrank), else -1 for the wrap to
+// handle. Anchoring by ID keeps ↑↓ stable across list changes.
+func (m *model) leftIndex(rows []threadRow) int {
+	for i, r := range rows {
+		if r.ID == m.leftSelID {
+			return i
+		}
+	}
+	for i, r := range rows {
+		if r.ID == m.threadID {
 			return i
 		}
 	}
@@ -753,9 +792,15 @@ func (m *model) switchToThread(threadID string) {
 		m.err = err
 		m.updateViewportContent()
 	}
+	m.leftSelID = threadID // the tree's selection follows the viewed thread
 	m.focus = focusChat
 	m.input.Blur()
 	m.promptTokens, m.completionTokens, m.totalTokens = 0, 0, 0 // per-thread totals
+	// streaming is per-view: the spinner shows only for this thread's own
+	// live turn (one this view started — its events still arrive); any
+	// other busy thread is a background turn and rides bgBusy's poll.
+	m.streaming = m.attachedThread == threadID && m.system.ThreadBusy(threadID)
+	m.started = time.Now() // the elapsed clock belongs to the new view
 }
 
 // formatTokens renders a token count compactly for the header readout:
@@ -779,8 +824,8 @@ const (
 )
 
 type layout struct {
-	chatW, sideW int // outer widths (including border)
-	bodyH        int // outer height of the chat / side panels
+	leftW, chatW, sideW int // outer widths (including border)
+	bodyH               int // outer height of the chat / side panels
 }
 
 func (m *model) calcLayout() layout {
@@ -792,7 +837,12 @@ func (m *model) calcLayout() layout {
 	if m.width >= 90 {
 		l.sideW = min(max(m.width*28/100, 26), 38)
 	}
-	l.chatW = m.width - l.sideW
+	// The left thread tree needs more room than the right panel: below
+	// 110 only the right panel shows.
+	if m.width >= 110 {
+		l.leftW = min(max(m.width*20/100, 24), 34)
+	}
+	l.chatW = m.width - l.sideW - l.leftW
 	return l
 }
 
@@ -1061,9 +1111,11 @@ func (m *model) View() string {
 	}
 
 	body := chat
+	if l.leftW > 0 {
+		body = lipgloss.JoinHorizontal(lipgloss.Top, m.renderLeft(l), body)
+	}
 	if l.sideW > 0 {
-		side := m.renderSide(l)
-		body = lipgloss.JoinHorizontal(lipgloss.Top, chat, side)
+		body = lipgloss.JoinHorizontal(lipgloss.Top, body, m.renderSide(l))
 	}
 
 	inputBox := m.renderBottom()
@@ -1078,7 +1130,7 @@ func (m *model) View() string {
 		enterDesc = "queue"
 	}
 	hints := []struct{ k, d string }{
-		{"tab", "focus"}, {"enter", enterDesc}, {"esc", escHint}, {"↑↓", "sidebar"}, {"pgup/pgdn", "scroll"}, {"^r", "resume"}, {"^n", "new"}, {"^o", "thinking"}, {"^l", "clear"}, {"^c", "quit"},
+		{"tab", "focus"}, {"enter", enterDesc}, {"esc", escHint}, {"↑↓", "select"}, {"pgup/pgdn", "scroll"}, {"^r", "threads"}, {"^n", "new"}, {"^o", "thinking"}, {"^l", "clear"}, {"^c", "quit"},
 	}
 	var hp []string
 	for _, h := range hints {
@@ -1111,17 +1163,31 @@ func (m *model) renderBottom() string {
 		Render(prompt + m.input.View())
 }
 
+// renderLeft draws the THREADS tree panel: every thread the store knows,
+// nested under its root, with the current thread marked and the selection
+// anchored by ID so ↑↓ survives list changes.
+func (m *model) renderLeft(l layout) string {
+	innerW := max(l.leftW-4, 1)
+	marks := threadTreeMarks{
+		sel:      m.leftSelID,
+		current:  m.threadID,
+		attached: m.attachedThread,
+	}
+	lines := buildThreadTreeLines(m.threadRows(), marks, m.frame, innerW)
+	// Clip to the panel so a long tree cannot push rows past the border.
+	if avail := l.bodyH - 3; len(lines) > avail {
+		lines = lines[:max(avail, 0)]
+	}
+	return m.panel("THREADS", strings.Join(lines, "\n"), l.leftW, l.bodyH, m.focus == focusLeft, colPink)
+}
+
 func (m *model) renderSide(l layout) string {
 	innerW := max(l.sideW-4, 1)
-	focused := m.focus == focusSidebar
 
-	// Sections (tool-pushed markdown) then running delegates; the body is
-	// clipped to the panel so a long section cannot push the stats away.
-	sel := ""
-	if focused {
-		sel = m.sidebarSelID
-	}
-	lines := buildSidebarLines(m.sidebar, innerW, m.frame, sel)
+	// Sections (tool-pushed markdown) only: threads live in the left
+	// tree now. The body is clipped to the panel so a long section
+	// cannot push the stats away.
+	lines := buildSidebarLines(m.sidebar, innerW)
 
 	// Stats block pinned to the bottom of the panel.
 	stat := func(k string, v any) string {
@@ -1143,7 +1209,7 @@ func (m *model) renderSide(l layout) string {
 	}
 	lines = append(lines, stats...)
 
-	return m.panel("SIDEBAR", strings.Join(lines, "\n"), l.sideW, l.bodyH, focused, colPink)
+	return m.panel("SIDEBAR", strings.Join(lines, "\n"), l.sideW, l.bodyH, false, colPink)
 }
 
 // --- Commands ---
@@ -1154,6 +1220,7 @@ func (m *model) sendMessage(text string) {
 	ctx, cancel := context.WithCancel(context.Background())
 	events, tid := m.system.HandleMessageWithContext(ctx, text, m.threadID)
 	m.threadID = tid
+	m.attachedThread = tid
 	m.refreshSidebar()
 	m.cancel = cancel
 
@@ -1167,6 +1234,7 @@ func (m *model) sendMessage(text string) {
 // endTurn releases the turn's context once it has finished.
 func (m *model) endTurn() {
 	m.streaming = false
+	m.attachedThread = ""
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil

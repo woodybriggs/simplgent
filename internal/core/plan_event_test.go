@@ -96,7 +96,7 @@ func TestPlanUpdateNotEmittedOnFailedTool(t *testing.T) {
 // through (or are dropped) as before.
 func TestForwardChildEventRestampsPlanUpdate(t *testing.T) {
 	in := StreamEvent{Type: "plan_update", ThreadID: "root-abc.child-def", Result: `{"plan":null,"tasks":[]}`}
-	out, ok := forwardChildEvent(in)
+	out, ok := (&System{}).forwardChildEvent(in)
 	if !ok {
 		t.Fatal("plan_update should be forwarded")
 	}
@@ -110,14 +110,14 @@ func TestForwardChildEventRestampsPlanUpdate(t *testing.T) {
 	// Existing types unchanged.
 	for _, typ := range []string{"tool_call", "tool_result", "approval_request"} {
 		ev := StreamEvent{Type: typ, ThreadID: "root-abc.child-def", Result: "x"}
-		fwd, ok := forwardChildEvent(ev)
+		fwd, ok := (&System{}).forwardChildEvent(ev)
 		if !ok || fwd.ThreadID != "root-abc.child-def" {
 			t.Fatalf("%s: ok=%v fwd=%+v (must pass through unstamped)", typ, ok, fwd)
 		}
 	}
 
 	// Unknown types dropped.
-	if _, ok := forwardChildEvent(StreamEvent{Type: "text", ThreadID: "root"}); ok {
+	if _, ok := (&System{}).forwardChildEvent(StreamEvent{Type: "text", ThreadID: "root"}); ok {
 		t.Fatal("text events must not be forwarded")
 	}
 }

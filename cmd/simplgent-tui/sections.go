@@ -3,18 +3,13 @@ package main
 import (
 	"encoding/json"
 	"strings"
-
-	"simplgent"
-
-	"github.com/charmbracelet/lipgloss"
 )
 
 // --- Sidebar sections (plan 2445e040) ---
 //
 // The sidebar is a generic list of markdown sections pushed by tools via
-// the Lua `sidebar` module, plus the derived delegates list. The whole
-// panel travels as one snapshot — {"sections":[{tool,markdown}],
-// "delegates":[{id,agent,status}]} — on both transports: sidebar_update
+// the Lua `sidebar` module. The whole panel travels as one snapshot —
+// {"sections":[{tool,markdown}]} — on both transports: sidebar_update
 // (push, after a tool call) and GetSidebarSnapshot (400ms poll reconcile).
 // Everything in this file is pure so sections_test.go can exercise it
 // without a live TUI.
@@ -25,19 +20,12 @@ type sidebarSection struct {
 	Markdown string `json:"markdown"`
 }
 
-// sidebarDelegate is one child thread of the viewed root, derived at read
-// time by core from the ThreadManager (never stored).
-type sidebarDelegate struct {
-	ID     string `json:"id"`
-	Agent  string `json:"agent"`
-	Status string `json:"status"`
-}
-
 // sidebarSnapshot is the sidebar_update payload: the whole panel keyed to
-// the root thread. Sections arrive sorted by tool name, delegates by ID.
+// the root thread. Sections arrive sorted by tool name. A "delegates"
+// array still arriving from core is ignored — thread rows come from the
+// store now.
 type sidebarSnapshot struct {
-	Sections  []sidebarSection  `json:"sections"`
-	Delegates []sidebarDelegate `json:"delegates"`
+	Sections []sidebarSection `json:"sections"`
 }
 
 // parseSidebarSnapshot decodes a snapshot payload. "" is the empty sidebar
@@ -63,10 +51,9 @@ func sectionHeader(tool string, width int) string {
 
 // buildSidebarLines assembles the panel body: every section rendered as
 // markdown (clipped later to the panel height — tools should keep their
-// sections concise), then the running delegates — selID, when non-empty,
-// marks the selected row — then the empty states. `frame` drives the
-// delegate spinners.
-func buildSidebarLines(snap sidebarSnapshot, innerW, frame int, selID string) []string {
+// sections concise), or the empty state when no tool has pushed anything.
+// Thread rows live in the left THREADS tree (buildThreadTreeLines), not here.
+func buildSidebarLines(snap sidebarSnapshot, innerW int) []string {
 	var lines []string
 	for _, sec := range snap.Sections {
 		if len(lines) > 0 {
@@ -78,35 +65,9 @@ func buildSidebarLines(snap sidebarSnapshot, innerW, frame int, selID string) []
 		}
 	}
 
-	// Delegates: running child threads only — finished work lives in the
-	// transcript, not the panel.
-	var delegates []string
-	for i, d := range snap.Delegates {
-		if d.Status != string(simplgent.StatusRunning) {
-			continue
-		}
-		dot := lipgloss.NewStyle().Foreground(lipgloss.Color(colGreen)).Render(spinnerFrames[(frame+i*3)%len(spinnerFrames)])
-		name := wrapOneLine(d.Agent, innerW-4)
-		id := faintStyle.Render(d.ID[:min(6, len(d.ID))])
-		row := dot + " " + lipgloss.NewStyle().Foreground(lipgloss.Color(colPink)).Render(name)
-		if d.ID == selID {
-			row = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent2)).Render("▸ ") + row
-		} else {
-			row = "  " + row
-		}
-		delegates = append(delegates, row, "    "+id)
-	}
-	switch {
-	case len(delegates) > 0 && len(lines) > 0:
-		lines = append(lines, faintStyle.Render(strings.Repeat("─", innerW)), dimStyle.Render("delegates"))
-		lines = append(lines, delegates...)
-	case len(delegates) > 0:
-		lines = append(lines, delegates...)
-	case len(lines) == 0:
+	if len(lines) == 0 {
 		lines = append(lines, "", dimStyle.Render("sidebar is empty"),
 			faintStyle.Render("tools render sections here"))
-	default:
-		lines = append(lines, faintStyle.Render("no active delegates"))
 	}
 	return lines
 }

@@ -6,7 +6,7 @@ import (
 )
 
 // EventKind tags which kind-tagged payload an Event carries. Exactly one
-// payload field (Text, Notif, Cross) is set, matching Kind.
+// payload field (Text, Notif, Cross, Question) is set, matching Kind.
 type EventKind string
 
 const (
@@ -16,6 +16,9 @@ const (
 	EventNotification EventKind = "notification"
 	// EventCrossThread replaces ThreadBus ThreadMessage.
 	EventCrossThread EventKind = "cross_thread"
+	// EventQuestion carries a cross-root question (ask_agent) to its
+	// target, or the recorded answer (reply_to) back to its asker.
+	EventQuestion EventKind = "question"
 )
 
 // Event is the unified envelope stored in a per-thread EventLog. It is the
@@ -28,9 +31,10 @@ type Event struct {
 	Time time.Time // enqueue time (telemetry/ordering tie-break only)
 
 	// Kind-tagged payloads — at most one is set:
-	Text  string        // EventUserMessage: raw user text (may contain newlines)
-	Notif *Notification // EventNotification: {ThreadID, Agent, Message}
-	Cross *CrossMessage // EventCrossThread: {From, Type, Content}
+	Text     string        // EventUserMessage: raw user text (may contain newlines)
+	Notif    *Notification // EventNotification: {ThreadID, Agent, Message}
+	Cross    *CrossMessage // EventCrossThread: {From, Type, Content}
+	Question *Question     // EventQuestion: snapshot of a pending question or a recorded answer
 }
 
 // CrossMessage is the cross-thread payload, folded in from ThreadMessage

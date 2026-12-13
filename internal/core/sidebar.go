@@ -64,7 +64,7 @@ func (s *System) SetSidebarSection(threadID, tool, markdown string) error {
 	if len(markdown) > sidebarSectionMax {
 		return fmt.Errorf("sidebar section %q: %d bytes exceeds %d cap", tool, len(markdown), sidebarSectionMax)
 	}
-	root := rootThreadID(threadID)
+	root := s.RootOf(threadID)
 
 	s.sidebarMu.Lock()
 	defer s.sidebarMu.Unlock()
@@ -109,7 +109,7 @@ func (s *System) ClearSidebarSection(threadID, tool string) {
 // snapshot is "" (every section cleared, no delegates): an empty payload is
 // how the TUI learns to drop the sidebar content.
 func (s *System) emitSidebarUpdate(threadID string, emit func(StreamEvent)) {
-	root := rootThreadID(threadID)
+	root := s.RootOf(threadID)
 	emit(StreamEvent{
 		Type:     "sidebar_update",
 		ThreadID: root,
@@ -121,7 +121,7 @@ func (s *System) emitSidebarUpdate(threadID string, emit func(StreamEvent)) {
 // the last take and clears the flag — the push-path gate: the dispatcher
 // calls it after every tool call and emits sidebar_update only on true.
 func (s *System) TakeSidebarDirty(threadID, tool string) bool {
-	root := rootThreadID(threadID)
+	root := s.RootOf(threadID)
 	s.sidebarMu.Lock()
 	defer s.sidebarMu.Unlock()
 	if s.sidebarDirty[root] == nil || !s.sidebarDirty[root][tool] {
@@ -131,8 +131,8 @@ func (s *System) TakeSidebarDirty(threadID, tool string) bool {
 	return true
 }
 
-// GetSidebarSnapshot returns the whole-sidebar JSON for rootThreadID — the
-// read twin of the sidebar_update event payload:
+// GetSidebarSnapshot returns the whole-sidebar JSON for threadID's root
+// (RootOf) — the read twin of the sidebar_update event payload:
 // {"sections":[{"tool":...,"markdown":...}],"delegates":[{...}]}.
 // Sections are sorted by tool name and delegates by thread ID so the
 // string-compare dirty guard in the TUI poll is stable. It returns "" when
@@ -140,7 +140,7 @@ func (s *System) TakeSidebarDirty(threadID, tool string) bool {
 // delegates list is derived live from the ThreadManager, never stored.
 // Marshal cannot fail for these all-string shapes, hence no error result.
 func (s *System) GetSidebarSnapshot(threadID string) string {
-	root := rootThreadID(threadID)
+	root := s.RootOf(threadID)
 
 	s.sidebarMu.Lock()
 	byTool := s.sidebarSections[root]
@@ -166,12 +166,12 @@ func (s *System) GetSidebarSnapshot(threadID string) string {
 }
 
 // sidebarDelegates derives the delegates section: child threads of root
-// (rootThreadID matches but the thread is not the root itself), sorted by
+// (RootOf matches but the thread is not the root itself), sorted by
 // ID for a deterministic snapshot. Read under the ThreadManager's own lock.
 func (s *System) sidebarDelegates(root string) []sidebarDelegate {
 	var delegates []sidebarDelegate
 	for _, mt := range s.threads.All() {
-		if mt.ID == root || rootThreadID(mt.ID) != root {
+		if mt.ID == root || s.RootOf(mt.ID) != root {
 			continue
 		}
 		delegates = append(delegates, sidebarDelegate{ID: mt.ID, Agent: mt.Agent, Status: string(mt.Status)})
