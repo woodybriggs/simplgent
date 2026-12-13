@@ -574,6 +574,27 @@ func (m *model) endThinking() {
 }
 
 func (m *model) handleEvent(ev simplgent.StreamEvent) {
+	// Thread view guard: single-flight means the running turn may belong
+	// to another thread (a delegate, or main while a sub-thread is shown),
+	// and its transcript events must not bleed into this view — the away
+	// thread's history is reloaded on switch. Three exceptions:
+	// sidebar_update is panel-scoped and filters itself below; a turn-end
+	// for the thread this view started still runs endTurn (cleanup only —
+	// no view mutation, no drain; the exit gate and wake supervisor claim
+	// that thread's queue), so a done seen while another thread is viewed
+	// cannot strand streaming/cancel; thread_title_update patches the
+	// global title map keyed by root, which is sidebar state for every
+	// view. Empty ThreadID fails open as defense only: the sendMessage
+	// relay stamps the turn's origin (stampOrigin), so an empty origin
+	// here means an unforeseen path — unknown origin beats silently
+	// dropping real events.
+	if ev.ThreadID != "" && ev.ThreadID != m.threadID &&
+		ev.Type != "sidebar_update" && ev.Type != "thread_title_update" {
+		if ev.ThreadID == m.attachedThread && (ev.Type == "done" || ev.Type == "canceled" || ev.Type == "error") {
+			m.endTurn()
+		}
+		return
+	}
 	if ev.Type != "thinking" {
 		m.endThinking()
 	}
@@ -1226,9 +1247,28 @@ func (m *model) sendMessage(text string) {
 
 	go func() {
 		for event := range events {
-			m.program.Send(streamMsg{event: event})
+			m.program.Send(streamMsg{event: stampOrigin(event, tid)})
 		}
 	}()
+}
+
+// stampOrigin attributes a stream event to the turn whose channel it arrived
+// on when the producer left the origin empty. Producers inside runLoop emit
+// text/thinking/tool deltas without a ThreadID (they know only their loop),
+// and the view guard fails open on an empty origin — so without this stamp a
+// turn's stream would render into whichever thread is on screen after a
+// mid-turn switch (the "streaming shows in every view" bug).
+//
+// The relay owns the stamp, not the emit closure: a child turn's tool
+// activity is forwarded onto the parent's stream as progress (cancel.go
+// forwardChildEvent) and must render in the parent's view, while root-keyed
+// events (sidebar/title/plan updates) and loop-stamped terminal events
+// (done/canceled/error/usage) already carry an origin and keep it.
+func stampOrigin(ev simplgent.StreamEvent, tid string) simplgent.StreamEvent {
+	if ev.ThreadID == "" {
+		ev.ThreadID = tid
+	}
+	return ev
 }
 
 // endTurn releases the turn's context once it has finished.
