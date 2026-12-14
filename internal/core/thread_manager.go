@@ -195,18 +195,36 @@ func (tm *ThreadManager) spawn(task, agentName, threadID, parentID, notifyID str
 		// so no path nests tm.mu around the store lock (lock-order safety).
 		tm.logs.Unregister(threadID)
 
-		tm.mu.Lock()
-		defer tm.mu.Unlock()
-		mt.Status = StatusStopped
-		if ctx.Err() != nil {
-			mt.result = ThreadResult{Error: ctx.Err()}
-			tm.notify(notifiedBy, threadID, agentName, "cancelled", "canceled")
-		} else if err != nil {
-			mt.result = ThreadResult{Error: err}
-			tm.notify(notifiedBy, threadID, agentName, "failed", fmt.Sprintf("failed: %v", err))
-		} else {
-			mt.result = ThreadResult{Content: content}
-			tm.notify(notifiedBy, threadID, agentName, "done", truncate(content, 200))
+		// Status, notify, and the hide decision all run under tm.mu;
+		// the store call must run after it is released — no path nests
+		// tm.mu around the store lock (lock-order safety). The inner
+		// closure keeps defer-unlock so a panic still releases tm.mu
+		// before the recovery defer re-locks it.
+		hide := func() bool {
+			tm.mu.Lock()
+			defer tm.mu.Unlock()
+			mt.Status = StatusStopped
+			var outcome, msg string
+			var res ThreadResult
+			switch {
+			case ctx.Err() != nil:
+				outcome, msg, res = "cancelled", "canceled", ThreadResult{Error: ctx.Err()}
+			case err != nil:
+				outcome, msg, res = "failed", fmt.Sprintf("failed: %v", err), ThreadResult{Error: err}
+			default:
+				outcome, msg, res = "done", truncate(content, 200), ThreadResult{Content: content}
+			}
+			mt.result = res
+			tm.notify(notifiedBy, threadID, agentName, outcome, msg)
+			// Visibility only: a successfully finished delegated child
+			// leaves the sidebar, its history stays on disk. Roots,
+			// failed, and cancelled threads are never hidden.
+			return outcome == "done" && mt.ParentID != ""
+		}()
+		if hide {
+			if err := tm.system.SetThreadHidden(threadID, true); err != nil {
+				tm.system.logMsg("[THREAD] hide %s: %v", shortID(threadID), err)
+			}
 		}
 	}()
 

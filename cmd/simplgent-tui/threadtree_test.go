@@ -54,7 +54,7 @@ func TestBuildThreadRows(t *testing.T) {
 	titles := map[string]string{
 		rootB: "The project", // only roots carry titles; children look up as ""
 	}
-	rows := buildThreadRows(threads, rootB, titles)
+	rows := buildThreadRows(threads, rootB, titles, nil)
 	want := []threadRow{
 		{ID: rootB, Agent: "main", Title: "The project", Depth: 0},
 		{ID: orphan, Agent: "lost", Depth: 0},
@@ -73,7 +73,7 @@ func TestBuildThreadRows(t *testing.T) {
 
 	// A nil titles map (nothing loaded yet) must not panic and leaves every
 	// row untitled.
-	for _, r := range buildThreadRows(threads, rootB, nil) {
+	for _, r := range buildThreadRows(threads, rootB, nil, nil) {
 		if r.Title != "" {
 			t.Errorf("nil titles map: row %s unexpectedly titled %q", r.ID, r.Title)
 		}
@@ -180,4 +180,37 @@ func ansiWidth(s string) int {
 		}
 	}
 	return w
+}
+
+// Hidden threads drop out of the rows: a finished delegated child is
+// gone, its children fall back to root-level rows, and the viewed root
+// stays visible even when hidden.
+func TestBuildThreadRowsHidden(t *testing.T) {
+	const (
+		rootA = "root-a"
+		rootB = "root-b"
+		kid1  = "root-a.k1"
+		kid2  = "root-a.k1.k2"
+	)
+	threads := []*simplgent.ManagedThread{
+		{ID: rootA, Agent: "worker"},
+		{ID: rootB, Agent: "main"},
+		{ID: kid1, Agent: "scout", ParentID: rootA},
+		{ID: kid2, Agent: "deep", ParentID: kid1},
+	}
+	hidden := map[string]bool{kid1: true, rootB: true}
+	rows := buildThreadRows(threads, rootB, nil, hidden)
+	want := []threadRow{
+		{ID: rootB, Agent: "main", Depth: 0}, // hidden, but it is the viewed root
+		{ID: rootA, Agent: "worker", Depth: 0},
+		{ID: kid2, Agent: "deep", Depth: 0}, // parent hidden → root-level row
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("want %d rows, got %+v", len(want), rows)
+	}
+	for i, w := range want {
+		if rows[i] != w {
+			t.Errorf("row %d: want %+v, got %+v", i, w, rows[i])
+		}
+	}
 }

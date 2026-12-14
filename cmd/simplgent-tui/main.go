@@ -294,6 +294,11 @@ type model struct {
 	// events (global sidebar state, so they pass the thread guard below).
 	titles map[string]string
 
+	// hidden maps thread ID → sidebar-hidden (finished delegated
+	// children): refreshed wholesale from the store on the 400ms poll —
+	// visibility changes only at thread completion, so there is no event path.
+	hidden map[string]bool
+
 	cancel context.CancelFunc // stops the running turn; nil when idle
 
 	// attachedThread is the thread whose turn this view started (set by
@@ -341,6 +346,7 @@ func initialModel() *model {
 		focus:      focusInput,
 		followTail: true,
 		titles:     make(map[string]string),
+		hidden:     make(map[string]bool),
 	}
 }
 
@@ -757,11 +763,13 @@ func (m *model) refreshSidebar() {
 	m.applySidebar(m.system.GetSidebarSnapshot(m.rootOf(m.threadID)))
 }
 
-// refreshTitles reloads the root-title map wholesale from the store: the
-// thread_title_update event is the primary path, the 400ms poll covers
-// titles generated while this view was on another thread or idle.
+// refreshTitles reloads the root-title map and the hidden set wholesale
+// from the store: the thread_title_update event is the primary title
+// path, the 400ms poll covers titles generated while this view was on
+// another thread or idle and any thread hidden since the last tick.
 func (m *model) refreshTitles() {
 	m.titles = m.system.ThreadTitles()
+	m.hidden = m.system.ThreadHidden()
 }
 
 // applySidebar decodes a snapshot payload and replaces the sidebar state.

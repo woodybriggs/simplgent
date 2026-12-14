@@ -47,6 +47,20 @@ func (s *System) ThreadTitles() map[string]string {
 	return s.store.ThreadTitles()
 }
 
+// ThreadHidden returns the set of thread IDs hidden from the sidebar
+// (finished delegated children), a copy of the store's cache — same
+// in-memory 400ms reconciliation path as ThreadTitles.
+func (s *System) ThreadHidden() map[string]bool {
+	return s.store.ThreadHidden()
+}
+
+// SetThreadHidden flips a thread's sidebar visibility flag in its
+// sidecar (persisted, survives restart). ThreadManager calls this when a
+// delegated child finishes successfully; roots are never hidden.
+func (s *System) SetThreadHidden(id string, hidden bool) error {
+	return s.store.SetThreadHidden(id, hidden)
+}
+
 // maybeAutoTitle schedules an automatic title generation for threadID's
 // root thread, if one is due. Gating: only a root thread's own turn may
 // title it (a child turn must never rewrite the root's sidebar), and an

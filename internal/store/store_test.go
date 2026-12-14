@@ -180,3 +180,57 @@ func TestListThreadsPopulatesTitleAndTokens(t *testing.T) {
 		t.Fatalf("Tokens: got %d, want 2", infos[0].Tokens)
 	}
 }
+
+// TestSetThreadHiddenRoundTrip covers the sidebar visibility flag as it
+// moves through the sidecar record: set → restart survives; a
+// hidden-only sidecar (no title) is not skipped by loadTitles; a title
+// written while hidden keeps the flag (and vice versa); unhide persists
+// and leaves the title intact.
+func TestSetThreadHiddenRoundTrip(t *testing.T) {
+	s := tempStore(t)
+	id := s.NewThread()
+
+	if err := s.SetThreadHidden(id, true); err != nil {
+		t.Fatalf("SetThreadHidden(true): %v", err)
+	}
+	if !s.ThreadHidden()[id] {
+		t.Fatalf("ThreadHidden() missing %q after set", id)
+	}
+
+	// Restart: a fresh Store over the same dir must reload the flag, and
+	// the hidden-only sidecar must not be dropped by loadTitles.
+	s2, err := New(s.dir)
+	if err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	if !s2.ThreadHidden()[id] {
+		t.Fatal("hidden flag lost across restart (hidden-only sidecar skipped?)")
+	}
+	if got := s2.ThreadTitles()[id]; got != "" {
+		t.Fatalf("hidden-only thread must carry no title, got %q", got)
+	}
+
+	// One record per thread: a title written while hidden must not clobber
+	// the flag, and the flag must not clobber the title.
+	if err := s2.SetThreadTitle(id, "Ship it", "explicit"); err != nil {
+		t.Fatalf("SetThreadTitle: %v", err)
+	}
+	if !s2.ThreadHidden()[id] {
+		t.Fatal("SetThreadTitle clobbered Hidden")
+	}
+
+	// Unhide persists across restart and leaves the title alone.
+	if err := s2.SetThreadHidden(id, false); err != nil {
+		t.Fatalf("SetThreadHidden(false): %v", err)
+	}
+	s3, err := New(s.dir)
+	if err != nil {
+		t.Fatalf("second restart: %v", err)
+	}
+	if s3.ThreadHidden()[id] {
+		t.Fatal("unhide did not persist across restart")
+	}
+	if title, _ := s3.ThreadTitle(id); title != "Ship it" {
+		t.Fatalf("title across restart: got %q, want %q", title, "Ship it")
+	}
+}

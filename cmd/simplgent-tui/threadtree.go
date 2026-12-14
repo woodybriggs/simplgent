@@ -55,12 +55,20 @@ func shareStatus(threads []*simplgent.ManagedThread) map[string]bool {
 // entry so a synthesized row never masks the store's. titles is the root
 // ID → sidebar title map; a nil map (no titles loaded yet) is fine —
 // rows just render their agent name.
-func buildThreadRows(threads []*simplgent.ManagedThread, currentRoot string, titles map[string]string) []threadRow {
+// hidden is the set of thread IDs dropped from the sidebar (finished
+// delegated children); nil is fine. A hidden thread's children fall back
+// to root-level orphan rows, and the viewed root is never dropped.
+func buildThreadRows(threads []*simplgent.ManagedThread, currentRoot string, titles map[string]string, hidden map[string]bool) []threadRow {
 	running := shareStatus(threads)
 
 	byID := make(map[string]*simplgent.ManagedThread, len(threads))
 	for _, mt := range threads {
 		if mt == nil || mt.ID == "" {
+			continue
+		}
+		// Hidden threads (finished delegated children) never render;
+		// the viewed root is never dropped.
+		if hidden[mt.ID] && mt.ID != currentRoot {
 			continue
 		}
 		if _, dup := byID[mt.ID]; dup {
@@ -238,5 +246,5 @@ func (m *model) threadRows() []threadRow {
 			threads = append(threads, &simplgent.ManagedThread{ID: root, Agent: agent, Status: status})
 		}
 	}
-	return buildThreadRows(threads, root, m.titles)
+	return buildThreadRows(threads, root, m.titles, m.hidden)
 }

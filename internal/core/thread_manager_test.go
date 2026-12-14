@@ -474,3 +474,120 @@ func TestNotifyWiresAssignedTaskOutcome(t *testing.T) {
 		t.Fatalf("unrelated completion mutated task: %+v", got)
 	}
 }
+
+// startHangingLLMServer starts the same Unix-socket SSE mock but its
+// handler never answers: it blocks until the client's request context
+// dies, so a spawned thread stays mid-turn until it is cancelled.
+func startHangingLLMServer(t *testing.T) string {
+	t.Helper()
+
+	short, err := os.MkdirTemp("", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(short) })
+	sockPath := filepath.Join(short, "hang.llm.sock")
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("failed to create unix socket: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done() // hold the turn open until the client goes away
+	})
+
+	server := &http.Server{Handler: mux}
+	go func() {
+		_ = server.Serve(ln)
+	}()
+
+	t.Cleanup(func() {
+		server.Close()
+		os.Remove(sockPath)
+	})
+
+	return sockPath
+}
+
+// TestChildHiddenOnDone: a delegated child that finishes successfully is
+// hidden from the sidebar once its loop exits (Wait returns only after
+// the hide decision has run).
+func TestChildHiddenOnDone(t *testing.T) {
+	sockPath := startLLMServer(t, "Done.")
+	s := newTestSystem(t, sockPath, "explorer", "You are an explorer agent.")
+
+	parentID := s.store.NewThread()
+	childID := store.ChildThreadID(parentID)
+	managed := s.threads.SpawnChild("Do the thing.", "explorer", childID, parentID, true)
+	managed.Wait()
+
+	if !s.ThreadHidden()[childID] {
+		t.Fatalf("finished child %q not hidden", childID)
+	}
+}
+
+// TestRootNeverHidden: root threads stay in the sidebar — hiding one
+// would erase the conversation list itself.
+func TestRootNeverHidden(t *testing.T) {
+	sockPath := startLLMServer(t, "Done.")
+	s := newTestSystem(t, sockPath, "explorer", "You are an explorer agent.")
+
+	mt := s.threads.Spawn("Do the thing.", "explorer")
+	mt.Wait()
+
+	if s.ThreadHidden()[mt.ID] {
+		t.Fatalf("root thread %q hidden", mt.ID)
+	}
+}
+
+// TestFailedChildNotHidden: a child whose loop errors stays visible —
+// the operator needs to find and inspect failures.
+func TestFailedChildNotHidden(t *testing.T) {
+	dead := filepath.Join(t.TempDir(), "dead.sock") // never served
+	s := newTestSystem(t, dead, "explorer", "You are an explorer agent.")
+
+	parentID := s.store.NewThread()
+	childID := store.ChildThreadID(parentID)
+	managed := s.threads.SpawnChild("Do the thing.", "explorer", childID, parentID, true)
+	res := managed.Wait()
+	if res.Error == nil {
+		t.Fatal("expected a connection error, got none")
+	}
+	if s.ThreadHidden()[childID] {
+		t.Fatalf("failed child %q hidden", childID)
+	}
+}
+
+// TestCancelledChildNotHidden: cancelling a running child keeps it in the
+// sidebar — the operator stopped it deliberately and still needs to see it.
+func TestCancelledChildNotHidden(t *testing.T) {
+	sockPath := startHangingLLMServer(t)
+	s := newTestSystem(t, sockPath, "explorer", "You are an explorer agent.")
+
+	parentID := s.store.NewThread()
+	childID := store.ChildThreadID(parentID)
+	managed := s.threads.SpawnChild("Do the thing.", "explorer", childID, parentID, true)
+
+	// Cancel once the child is registered as running, so the outcome is
+	// "cancelled" rather than a race with a finished loop.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		status, ok := s.threads.GetStatus(childID)
+		if ok && status == StatusRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("child never reached running (status %q, ok %v)", status, ok)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	s.threads.Cancel(childID)
+	managed.Wait()
+
+	if s.ThreadHidden()[childID] {
+		t.Fatalf("cancelled child %q hidden", childID)
+	}
+}

@@ -256,6 +256,7 @@ type threadMeta struct {
 	Title   string `json:"title"`
 	Source  string `json:"source,omitempty"`
 	Updated string `json:"updated,omitempty"` // RFC3339 of the last write
+	Hidden  bool   `json:"hidden,omitempty"`  // sidebar visibility (finished delegated child)
 }
 
 // TitleMaxLen caps stored titles: the sidebar renders exactly one line.
@@ -294,14 +295,50 @@ func (s *Store) SetThreadTitle(id, title, source string) error {
 			return ErrTitleProtected
 		}
 	}
-	meta := threadMeta{Title: title, Source: source, Updated: time.Now().UTC().Format(time.RFC3339)}
+	// Flip only the title fields on the cached record: the sidecar is one
+	// record per thread, so a title write must not clobber Hidden.
+	meta := s.titles[id]
+	meta.Title = title
+	meta.Source = source
+	meta.Updated = time.Now().UTC().Format(time.RFC3339)
+	if err := s.writeMeta(id, meta); err != nil {
+		return err
+	}
+	s.titles[id] = meta
+	return nil
+}
+
+// SetThreadHidden persists the sidebar visibility flag for a thread in
+// its sidecar and updates the cache write-through. Hidden is how a
+// finished delegated child leaves the TUI sidebar while its message
+// history stays untouched on disk. Title and Source are preserved: the
+// sidecar is one record per thread, so this reads the cached meta and
+// flips only the flag.
+func (s *Store) SetThreadHidden(id string, hidden bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	meta := s.titles[id]
+	if meta.Hidden == hidden {
+		return nil
+	}
+	meta.Hidden = hidden
+	meta.Updated = time.Now().UTC().Format(time.RFC3339)
+	if err := s.writeMeta(id, meta); err != nil {
+		return err
+	}
+	s.titles[id] = meta
+	return nil
+}
+
+// writeMeta persists a threadMeta sidecar atomically: temp + rename so a
+// crash mid-write never leaves a truncated file that loadTitles would
+// silently skip. Caller must hold s.mu.
+func (s *Store) writeMeta(id string, meta threadMeta) error {
 	data, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
-	// Atomic: temp + rename so a crash mid-write never leaves a truncated
-	// sidecar that loadTitles would silently skip.
-	tmp, err := os.CreateTemp(s.dir, ".title-*.tmp")
+	tmp, err := os.CreateTemp(s.dir, ".meta-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -318,7 +355,6 @@ func (s *Store) SetThreadTitle(id, title, source string) error {
 		os.Remove(tmp.Name())
 		return err
 	}
-	s.titles[id] = meta
 	return nil
 }
 
@@ -336,7 +372,7 @@ func (s *Store) loadTitles() {
 			continue
 		}
 		var meta threadMeta
-		if err := json.Unmarshal(data, &meta); err != nil || meta.Title == "" {
+		if err := json.Unmarshal(data, &meta); err != nil || (meta.Title == "" && !meta.Hidden) {
 			continue
 		}
 		id := strings.TrimSuffix(filepath.Base(path), ".meta.json")
@@ -374,6 +410,22 @@ func (s *Store) ThreadTitles() map[string]string {
 	for id, meta := range s.titles {
 		if meta.Title != "" {
 			out[id] = meta.Title
+		}
+	}
+	return out
+}
+
+// ThreadHidden returns a copy of the hidden set: thread IDs whose
+// sidecar marks them hidden. Cheap in-memory read like ThreadTitles, so
+// the TUI's 400ms sidebar poll can drop finished delegated children
+// without touching message histories.
+func (s *Store) ThreadHidden() map[string]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]bool)
+	for id, meta := range s.titles {
+		if meta.Hidden {
+			out[id] = true
 		}
 	}
 	return out
