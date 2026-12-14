@@ -5,9 +5,6 @@ import (
 	"fmt"
 	"simplgent"
 	"strings"
-	"time"
-
-	"github.com/charmbracelet/lipgloss"
 )
 
 // historyToMessages rebuilds the chat view from a stored thread, the same
@@ -141,80 +138,4 @@ func resolveThread(sys *simplgent.System, ref string) (string, error) {
 		return "", fmt.Errorf("no thread matches %q", ref)
 	}
 	return match, nil
-}
-
-// --- Picker ---
-
-func (m *model) openPicker() {
-	threads, err := m.system.ListThreads()
-	if err != nil {
-		m.err = err
-		m.updateViewportContent()
-		return
-	}
-	m.threadList = threads
-	m.pickSel = 0
-	for i, t := range threads {
-		if t.ID == m.threadID {
-			m.pickSel = i
-		}
-	}
-	m.picking = true
-}
-
-func (m *model) movePicker(d int) {
-	if n := len(m.threadList); n > 0 {
-		m.pickSel = min(max(m.pickSel+d, 0), n-1)
-	}
-}
-
-func relTime(t time.Time) string {
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return "just now"
-	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
-	case d < 7*24*time.Hour:
-		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
-	}
-	return t.Format("Jan 2")
-}
-
-// renderPicker draws the thread list in a w×h box, two rows per thread,
-// scrolled to keep the selection visible.
-func (m *model) renderPicker(w, h int) string {
-	if len(m.threadList) == 0 {
-		return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center,
-			dimStyle.Render("no saved threads yet"))
-	}
-	hint := dimStyle.Render("↑↓ select  ") + keyStyle.Render("enter") + dimStyle.Render(" resume  ") + keyStyle.Render("esc") + dimStyle.Render(" cancel")
-	rows := max((h-2)/2, 1)
-	start := 0
-	if m.pickSel >= rows {
-		start = m.pickSel - rows + 1
-	}
-	lines := []string{hint, ""}
-	for i := start; i < len(m.threadList) && i < start+rows; i++ {
-		t := m.threadList[i]
-		title := t.Title
-		if title == "" {
-			title = "(no messages)"
-		}
-		meta := fmt.Sprintf("%s · %s · %d msgs", t.ID[:min(8, len(t.ID))], relTime(t.Updated), t.Messages)
-		if t.ID == m.threadID {
-			meta += " · current"
-		}
-		marker, titleStyle := "  ", textStyle
-		if i == m.pickSel {
-			marker = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent2)).Render("▸ ")
-			titleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color(colAccent2))
-		}
-		lines = append(lines,
-			marker+titleStyle.Render(wrapOneLine(title, w-2)),
-			"  "+faintStyle.Render(wrapOneLine(meta, w-2)))
-	}
-	return strings.Join(lines, "\n")
 }

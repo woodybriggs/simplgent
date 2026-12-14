@@ -161,8 +161,8 @@ func (s *System) generateTitle(rootID, model, seed string, emit func(StreamEvent
   issued after an auto title always sticks.
 - **Orphaned/dotted roots**: `RootOf` + registry handle them like any
   root; titles are keyed by the root ID, and `System.ListThreads` already
-  merges registry-confirmed orphans, so their titles surface in the picker
-  with no extra code.
+  merges registry-confirmed orphans, so their titles surface in the
+  sidebar with no extra code.
 
 ## Event flow
 

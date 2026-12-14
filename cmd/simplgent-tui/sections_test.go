@@ -3,9 +3,7 @@ package main
 import (
 	"strings"
 	"testing"
-	"time"
 
-	"simplgent"
 	"simplgent/internal/store"
 )
 
@@ -75,13 +73,13 @@ func TestBuildSidebarLines(t *testing.T) {
 	}
 }
 
-// The ctrl+R picker enumerates ALL root threads from the store — main and
+// The thread list enumerates ALL root threads from the store — main and
 // summoned alike — never only children of the current root. A summoned
 // root is a fresh UUID (no dot) whose task is persisted as its first
 // message, so it must survive both of the store's filters: no "." in the
-// ID, at least one message. (openPicker → System.ListThreads →
+// ID, at least one message. (refreshStoredThreads → System.ListThreads →
 // Store.ListThreads; System.ListThreads is a passthrough.)
-func TestPickerEnumeratesSummonedRoots(t *testing.T) {
+func TestThreadListEnumeratesSummonedRoots(t *testing.T) {
 	st, err := store.New(t.TempDir())
 	if err != nil {
 		t.Fatalf("store: %v", err)
@@ -110,27 +108,12 @@ func TestPickerEnumeratesSummonedRoots(t *testing.T) {
 		got[th.ID] = true
 	}
 	if !got[mainRoot] {
-		t.Errorf("main root missing from picker enumeration: %+v", threads)
+		t.Errorf("main root missing from the thread list: %+v", threads)
 	}
 	if !got[summoned] {
-		t.Errorf("summoned peer root missing from picker enumeration: %+v", threads)
+		t.Errorf("summoned peer root missing from the thread list: %+v", threads)
 	}
 	if got[child] {
 		t.Errorf("child thread must not be listed: %+v", threads)
-	}
-}
-
-// A summoned root listed by the picker renders like any other root:
-// title plus ID prefix, so the user can recognize it.
-func TestRenderPickerShowsSummonedRoot(t *testing.T) {
-	m := &model{threadList: []simplgent.ThreadInfo{{
-		ID:       "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-		Title:    "summoned helper task",
-		Messages: 3,
-		Updated:  time.Now(),
-	}}}
-	out := m.renderPicker(40, 12)
-	if !strings.Contains(out, "summoned helper task") || !strings.Contains(out, "aaaaaaaa") {
-		t.Fatalf("summoned root missing from picker render: %q", out)
 	}
 }

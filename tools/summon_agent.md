@@ -45,7 +45,7 @@ waiting for completion.
 ### Notes
 
 - The summoned thread is a root: it shows up in `list_tasks` and the
-  thread picker like any other root, and has no parent — `stop_task`
+  TUI's thread sidebar like any other root, and has no parent — `stop_task`
   does not apply to it
 - When it finishes, a notification lands in your root's inbox; your root
   can read the result with `check_task` using the returned thread ID

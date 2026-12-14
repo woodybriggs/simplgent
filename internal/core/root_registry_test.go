@@ -125,7 +125,7 @@ func TestMarkRootKvFailureLeavesNoPhantom(t *testing.T) {
 	}
 }
 
-// TestListThreadsMergesOrphans pins the picker contract: store.ListThreads
+// TestListThreadsMergesOrphans pins the thread-list contract: store.ListThreads
 // skips any dotted ID as a child thread, so an orphaned thread would
 // vanish from the listing after orphan_thread unless the System-level
 // merge adds it back. A flag whose file is gone must not fabricate an

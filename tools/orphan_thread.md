@@ -12,8 +12,8 @@ args:
 Detach a child thread from its parent and durably flag it as the root of
 its own conversation. The thread keeps running and keeps its ID, but after
 the orphan it no longer answers to the old parent: `stop_task` and cancel
-sweeps keyed on the parent no longer see it, and it appears in thread
-pickers as its own conversation.
+sweeps keyed on the parent no longer see it, and it appears in the
+thread sidebar as its own conversation.
 
 ### When to use
 
@@ -36,4 +36,4 @@ pickers as its own conversation.
 - The thread keeps running; orphaning does not stop or restart it
 - The orphan is durable: the root flag is written to the kv store before
   the detach, so it survives restarts
-- After orphaning, resume it from the thread picker like any root thread
+- After orphaning, resume it from the thread sidebar like any root thread

@@ -279,8 +279,10 @@ type model struct {
 
 	showThinking bool // ctrl+o: expand finished thinking instead of folding it
 
-	focus     focusArea
-	leftSelID string // selection anchor for the left thread tree; stable across rebuilds
+	focus      focusArea
+	leftSelID  string // selection anchor for the left thread tree; stable across rebuilds
+	leftOffset int    // scroll offset of the left tree window, kept following leftSelID
+	// by leftWindow (pure, tested in threadtree_test.go)
 
 	// sidebar is the whole-panel state: markdown sections pushed by tools
 	// plus the derived delegates list, applied from sidebar_update events
@@ -299,6 +301,13 @@ type model struct {
 	// visibility changes only at thread completion, so there is no event path.
 	hidden map[string]bool
 
+	// storedThreads is the persisted root-thread listing
+	// (System.ListThreads), refreshed wholesale on the 400ms poll so the
+	// sidebar can list disk threads without store I/O on every render.
+	// nil until the first poll; a failed refresh keeps the last good
+	// listing rather than blanking the panel.
+	storedThreads []simplgent.ThreadInfo
+
 	cancel context.CancelFunc // stops the running turn; nil when idle
 
 	// attachedThread is the thread whose turn this view started (set by
@@ -315,10 +324,6 @@ type model struct {
 
 	approvals []simplgent.ApprovalRequest // tool calls waiting on the user, oldest first
 
-	// thread picker (ctrl+r)
-	picking    bool
-	threadList []simplgent.ThreadInfo
-	pickSel    int
 }
 
 func initialModel() *model {
@@ -391,14 +396,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case pollMsg:
 		m.refreshSidebar()
 		m.refreshTitles()
+		m.refreshStoredThreads()
 		m.refreshApprovals()
 		m.observeBackgroundTurn()
 		return m, pollLater(m.system)
 
 	case tea.KeyMsg:
-		if m.picking {
-			return m, m.updatePicker(msg)
-		}
 		if len(m.approvals) > 0 {
 			if cmd, handled := m.updateApproval(msg); handled {
 				return m, cmd
@@ -406,9 +409,11 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.Type {
 		case tea.KeyCtrlR:
-			// Thread switching must work mid-turn: the running turn keeps
-			// going in the background while another thread is viewed.
-			m.openPicker()
+			// Focus the left THREADS tree (re-anchored to the viewed
+			// thread); a second press cycles back to chat. Thread switching
+			// still works mid-turn: enter in the tree hands off while the
+			// running turn keeps going in the background.
+			m.toggleThreadsFocus()
 			return m, nil
 		case tea.KeyCtrlN:
 			if !m.streaming {
@@ -540,34 +545,6 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 
 	return m, tea.Batch(cmds...)
-}
-
-func (m *model) updatePicker(msg tea.KeyMsg) tea.Cmd {
-	switch msg.String() {
-	case "ctrl+c":
-		m.system.Close()
-		return tea.Quit
-	case "esc", "ctrl+r":
-		m.picking = false
-	case "up", "k":
-		m.movePicker(-1)
-	case "down", "j":
-		m.movePicker(1)
-	case "pgup":
-		m.movePicker(-5)
-	case "pgdown":
-		m.movePicker(5)
-	case "enter":
-		m.picking = false
-		if len(m.threadList) > 0 {
-			// switchToThread, not loadThread: the spinner and turn state
-			// must re-attach to the picked thread, not the old one.
-			m.switchToThread(m.threadList[m.pickSel].ID)
-		}
-		m.focus = focusInput
-		return m.input.Focus()
-	}
-	return nil
 }
 
 // endThinking folds the thinking block that is still streaming, if any: the
@@ -772,6 +749,20 @@ func (m *model) refreshTitles() {
 	m.hidden = m.system.ThreadHidden()
 }
 
+// refreshStoredThreads reloads the persisted root-thread listing that the
+// sidebar unions with the ThreadManager's live threads. It rides the same
+// 400ms poll as refreshTitles: a directory read plus per-thread stat, far
+// too heavy for every render but cheap enough four times a second. A
+// failure keeps the last good listing — a transient store error must not
+// blank the disk threads out of the panel.
+func (m *model) refreshStoredThreads() {
+	threads, err := m.system.ListThreads()
+	if err != nil {
+		return
+	}
+	m.storedThreads = threads
+}
+
 // applySidebar decodes a snapshot payload and replaces the sidebar state.
 // "" is the empty sidebar; a malformed payload keeps the last good state
 // instead of blanking the panel.
@@ -814,6 +805,29 @@ func (m *model) leftIndex(rows []threadRow) int {
 		}
 	}
 	return -1
+}
+
+// focusThreads moves focus to the left THREADS tree, re-anchoring the
+// selection to the viewed thread's row so ↑↓ starts from where the user
+// actually is. Called by ctrl+r (toggleThreadsFocus).
+func (m *model) focusThreads() {
+	m.focus = focusLeft
+	m.input.Blur()
+	if root := m.rootOf(m.threadID); root != "" {
+		m.leftSelID = root
+	}
+}
+
+// toggleThreadsFocus implements ctrl+r: focus the left tree, or cycle back
+// to chat when the tree already has focus. Kept deliberately simple — one
+// key, two states; esc from the tree goes to input as before.
+func (m *model) toggleThreadsFocus() {
+	if m.focus == focusLeft {
+		m.focus = focusChat
+		m.input.Blur()
+		return
+	}
+	m.focusThreads()
 }
 
 func (m *model) switchToThread(threadID string) {
@@ -1135,9 +1149,6 @@ func (m *model) View() string {
 	if m.focus == focusInput {
 		chat = m.panel(chatTitle, m.vp.View(), l.chatW, l.bodyH, false, colAccent)
 	}
-	if m.picking {
-		chat = m.panel("RESUME THREAD", m.renderPicker(m.vp.Width, m.vp.Height), l.chatW, l.bodyH, true, colAccent2)
-	}
 
 	body := chat
 	if l.leftW > 0 {
@@ -1158,8 +1169,12 @@ func (m *model) View() string {
 	if m.streaming {
 		enterDesc = "queue"
 	}
+	threadDesc := "threads"
+	if m.focus == focusLeft {
+		threadDesc = "chat" // second ^r press cycles back
+	}
 	hints := []struct{ k, d string }{
-		{"tab", "focus"}, {"enter", enterDesc}, {"esc", escHint}, {"↑↓", "select"}, {"pgup/pgdn", "scroll"}, {"^r", "threads"}, {"^n", "new"}, {"^o", "thinking"}, {"^l", "clear"}, {"^c", "quit"},
+		{"tab", "focus"}, {"enter", enterDesc}, {"esc", escHint}, {"↑↓", "select"}, {"pgup/pgdn", "scroll"}, {"^r", threadDesc}, {"^n", "new"}, {"^o", "thinking"}, {"^l", "clear"}, {"^c", "quit"},
 	}
 	var hp []string
 	for _, h := range hints {
@@ -1202,10 +1217,17 @@ func (m *model) renderLeft(l layout) string {
 		current:  m.threadID,
 		attached: m.attachedThread,
 	}
-	lines := buildThreadTreeLines(m.threadRows(), marks, m.frame, innerW)
-	// Clip to the panel so a long tree cannot push rows past the border.
-	if avail := l.bodyH - 3; len(lines) > avail {
-		lines = lines[:max(avail, 0)]
+	rows := m.threadRows()
+	lines := buildThreadTreeLines(rows, marks, m.frame, innerW)
+	// Window, don't clip: the visible slice follows the selection anchor
+	// (leftWindow, pure) so a long tree scrolls instead of hiding its
+	// tail. The offset is clamped against the current row count, so a
+	// shrinking list or a re-anchored selection can never leave the
+	// window past the end.
+	avail := max(l.bodyH-3, 0)
+	m.leftOffset = leftWindow(len(rows), m.leftIndex(rows), avail, m.leftOffset)
+	if len(lines) > avail {
+		lines = lines[m.leftOffset : m.leftOffset+avail]
 	}
 	return m.panel("THREADS", strings.Join(lines, "\n"), l.leftW, l.bodyH, m.focus == focusLeft, colPink)
 }
